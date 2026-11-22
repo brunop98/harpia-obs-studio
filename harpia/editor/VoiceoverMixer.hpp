@@ -5,8 +5,11 @@
 #include <QString>
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <vector>
+
+struct AVIOContext;
 
 namespace harpia {
 
@@ -58,8 +61,10 @@ public:
 	// atempo), matching a clip played faster. Returns true on success.
 	static bool decodeToWav(const QString &inPath, const QString &outWav, double speed = 1.0);
 
-	// Decode only the start of a sound for a short catalog audition.
-	static std::vector<float> decodePreview(const QString &path, qint64 maxMs);
+	// Deliver stereo float blocks at 48 kHz from an already opened media input.
+	// Returning false from the callback stops decoding.
+	static void decodePreview(AVIOContext &input, qint64 maxMs,
+				  const std::function<bool(const float *, size_t)> &consume);
 
 	// Exposed for unit testing: apply gain + shaped fades to one take and add it
 	// into `mix` (interleaved stereo) at `startFrame`; and build the ducking gain

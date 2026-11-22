@@ -345,6 +345,8 @@ target_sources(
     editor/audio_lib_remote_server/AudioLibRemoteServerBrowser.hpp
     editor/audio_lib_remote_server/AudioLibRemoteServer.cpp
     editor/audio_lib_remote_server/AudioLibRemoteServer.hpp
+    editor/audio_lib_remote_server/AudioLibRemoteServerPreview.cpp
+    editor/audio_lib_remote_server/AudioLibRemoteServerPreview.hpp
     editor/audio_lib_remote_server/AudioLibRemoteServerSound.hpp
     editor/TimelineAudio.cpp
     editor/TimelineAudio.hpp

@@ -119,14 +119,18 @@ Three modes, each one step up from the last:
   - **Add → XA1 Audio…** opens the live Servidor XA1 catalog in the Sources
     panel. Search by name or folder and open **Filters** to narrow by file
     name, path, extension, duration range, or XA1 player support. **Order by**
-    sorts by name, duration, or path in either direction. Preview the first 15
-    seconds, then click **Add at Playhead** or drag the sound to an audio lane.
+    sorts by name, duration, or path in either direction. **Preview** streams up
+    to 15 seconds from the XA1. Click **Add at Playhead** or drag the sound to an audio lane.
     Use **Sound library… → Add from XA1…** to save a reusable sound, or
     **Browse XA1 Audio…** when choosing a sound for a rule or component.
-    In **Connection…**, enter the HTTPS address shown on the XA1, select
-    `certificado-rede-xa1.cer`, and enter the server password if enabled.
-    Harpia remembers the server and certificate. On Windows, Harpia protects
-    the saved password with your Windows account.
+    In **Connection…**, select the XA1 device certificate or current LAN CA,
+    and enter the server password if enabled. **Automatically find XA1** uses
+    the local ADB Master discovery service on port 3000. Start ADB Master with
+    `iniciar-adb-master.cmd`. Harpia connects when it finds one trusted XA1 and
+    remembers its device key so it can reconnect when the IP changes. When
+    multiple devices appear, enter your phone's HTTPS address to select it.
+    Turn off automatic discovery to use a fixed address. On Windows, Harpia
+    protects the saved password with your Windows account.
     If a request fails, use **Copy error details** for a report with the
     server, certificate, HTTP status, and network error. The same report
     appears in **Help → Error Logs**.

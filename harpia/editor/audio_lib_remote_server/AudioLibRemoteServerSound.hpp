@@ -11,6 +11,7 @@ struct AudioLibRemoteServerSound {
 	QString name;
 	QString path;
 	QUrl downloadUrl;
+	QUrl listenUrl;
 	qint64 sizeBytes = -1;
 	double durationSeconds = -1;
 	bool durationExact = false;

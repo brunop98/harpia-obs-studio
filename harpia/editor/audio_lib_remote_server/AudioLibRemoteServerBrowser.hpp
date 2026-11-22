@@ -16,7 +16,7 @@ class QTimer;
 class QVBoxLayout;
 
 namespace harpia {
-class AudioPreview;
+class AudioLibRemoteServerPreview;
 
 class AudioLibRemoteServerBrowser : public QWidget {
 	Q_OBJECT
@@ -65,16 +65,14 @@ private:
 	QPushButton *action_ = nullptr;
 	QLabel *status_ = nullptr;
 	QTimer *searchDelay_ = nullptr;
-	QTimer *previewTimer_ = nullptr;
-	AudioPreview *preview_ = nullptr;
+	QTimer *discoveryTimer_ = nullptr;
+	AudioLibRemoteServerPreview *preview_ = nullptr;
 	QPointer<QNetworkReply> searchReply_;
-	QPointer<QNetworkReply> previewReply_;
 	QString pageStatus_;
 	QString errorReport_;
 	int offset_ = 0;
 	int total_ = 0;
-	quint64 previewGeneration_ = 0;
-	bool previewing_ = false;
+	bool retryAfterDiscovery_ = false;
 };
 
 } // namespace harpia

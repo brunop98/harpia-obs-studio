@@ -15,6 +15,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -42,35 +43,23 @@ std::optional<long long> outputFrameLimit(qint64 ms)
 	return frames <= maximum ? std::optional<long long>(frames) : std::nullopt;
 }
 
-// Decode any audio file to interleaved stereo float @ 48 kHz. Empty vector if the
-// file has no audio stream or can't be decoded (caller treats that as silence).
-std::vector<float> decodeToFloat(const QString &path, size_t sampleLimit = std::vector<float>().max_size())
+template<typename Consumer>
+void decodeFloat(AVFormatContext *fmt, size_t sampleLimit, const Consumer &consume)
 {
-	std::vector<float> out;
-	AVFormatContext *fmt = nullptr;
-	if (avformat_open_input(&fmt, path.toUtf8().constData(), nullptr, nullptr) < 0)
-		return out;
-	if (avformat_find_stream_info(fmt, nullptr) < 0) {
-		avformat_close_input(&fmt);
-		return out;
-	}
+	if (avformat_find_stream_info(fmt, nullptr) < 0)
+		return;
 	const int aIdx = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
-	if (aIdx < 0) {
-		avformat_close_input(&fmt);
-		return out;
-	}
+	if (aIdx < 0)
+		return;
 	AVStream *st = fmt->streams[aIdx];
 	const AVCodec *dec = avcodec_find_decoder(st->codecpar->codec_id);
 	AVCodecContext *dc = dec ? avcodec_alloc_context3(dec) : nullptr;
-	if (!dc) {
-		avformat_close_input(&fmt);
-		return out;
-	}
+	if (!dc)
+		return;
 	avcodec_parameters_to_context(dc, st->codecpar);
 	if (avcodec_open2(dc, dec, nullptr) < 0) {
 		avcodec_free_context(&dc);
-		avformat_close_input(&fmt);
-		return out;
+		return;
 	}
 
 	SwrContext *swr = nullptr;
@@ -84,49 +73,64 @@ std::vector<float> decodeToFloat(const QString &path, size_t sampleLimit = std::
 		if (swr)
 			swr_free(&swr);
 		avcodec_free_context(&dc);
-		avformat_close_input(&fmt);
-		return out;
+		return;
 	}
 
 	AVPacket *pkt = av_packet_alloc();
 	AVFrame *fr = av_frame_alloc();
+	size_t samplesWritten = 0;
+	bool keepDecoding = pkt && fr;
+	const auto moreSamples = [&] { return keepDecoding && samplesWritten < sampleLimit; };
+	std::vector<float> block;
 	auto convert = [&](AVFrame *f, bool flush) {
 		const int inSamples = flush ? 0 : f->nb_samples;
 		const int maxOut = int(swr_get_out_samples(swr, inSamples));
 		if (maxOut <= 0)
 			return;
-		const size_t base = out.size();
-		out.resize(base + size_t(maxOut) * kCh);
-		uint8_t *op = reinterpret_cast<uint8_t *>(out.data() + base);
+		block.resize(size_t(maxOut) * kCh);
+		uint8_t *op = reinterpret_cast<uint8_t *>(block.data());
 		const uint8_t **in = flush ? nullptr : (const uint8_t **)f->extended_data;
 		const int got = swr_convert(swr, &op, maxOut, in, inSamples);
-		if (got > 0)
-			out.resize(base + size_t(got) * kCh);
-		else
-			out.resize(base);
+		if (got > 0) {
+			const size_t count = std::min(size_t(got) * kCh, sampleLimit - samplesWritten);
+			samplesWritten += count;
+			keepDecoding = consume(block.data(), count);
+		}
 	};
 
-	while (out.size() < sampleLimit && av_read_frame(fmt, pkt) >= 0) {
+	while (moreSamples() && av_read_frame(fmt, pkt) >= 0) {
 		if (pkt->stream_index == aIdx && avcodec_send_packet(dc, pkt) >= 0) {
-			while (out.size() < sampleLimit && avcodec_receive_frame(dc, fr) >= 0)
+			while (moreSamples() && avcodec_receive_frame(dc, fr) >= 0)
 				convert(fr, false);
 		}
 		av_packet_unref(pkt);
 	}
-	if (out.size() < sampleLimit) {
+	if (moreSamples()) {
 		avcodec_send_packet(dc, nullptr);
-		while (out.size() < sampleLimit && avcodec_receive_frame(dc, fr) >= 0)
+		while (moreSamples() && avcodec_receive_frame(dc, fr) >= 0)
 			convert(fr, false);
-		if (out.size() < sampleLimit)
+		if (moreSamples())
 			convert(fr, true); // flush the resampler
 	}
-	if (out.size() > sampleLimit)
-		out.resize(sampleLimit);
 
 	av_frame_free(&fr);
 	av_packet_free(&pkt);
 	swr_free(&swr);
 	avcodec_free_context(&dc);
+}
+
+// Decode any audio file to interleaved stereo float @ 48 kHz. Empty vector if
+// the file has no audio stream or can't be decoded.
+std::vector<float> decodeToFloat(const QString &path)
+{
+	std::vector<float> out;
+	AVFormatContext *fmt = nullptr;
+	if (avformat_open_input(&fmt, path.toUtf8().constData(), nullptr, nullptr) < 0)
+		return out;
+	decodeFloat(fmt, out.max_size(), [&out](const float *samples, size_t count) {
+		out.insert(out.end(), samples, samples + count);
+		return true;
+	});
 	avformat_close_input(&fmt);
 	return out;
 }
@@ -306,10 +310,26 @@ std::vector<float> atempoStretch(const std::vector<float> &in, double speed)
 }
 } // namespace
 
-std::vector<float> VoiceoverMixer::decodePreview(const QString &path, qint64 maxMs)
+void VoiceoverMixer::decodePreview(AVIOContext &input, qint64 maxMs,
+				  const std::function<bool(const float *, size_t)> &consume)
 {
 	const auto frames = outputFrameLimit(maxMs);
-	return frames && *frames > 0 ? decodeToFloat(path, size_t(*frames) * kCh) : std::vector<float>();
+	if (!frames || *frames <= 0)
+		return;
+	AVFormatContext *fmt = avformat_alloc_context();
+	if (!fmt)
+		return;
+	fmt->pb = &input;
+	fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+	// Leave room in the first HTTP range for playback before requesting more.
+	fmt->probesize = 64 * 1024;
+	fmt->max_analyze_duration = 250000;
+	// Every read must pass through the authenticated XA1 range source.
+	fmt->io_open = [](AVFormatContext *, AVIOContext **, const char *, int, AVDictionary **) { return AVERROR(EACCES); };
+	if (avformat_open_input(&fmt, nullptr, nullptr, nullptr) < 0)
+		return;
+	decodeFloat(fmt, size_t(*frames) * kCh, consume);
+	avformat_close_input(&fmt);
 }
 
 bool VoiceoverMixer::decodeToWav(const QString &inPath, const QString &outWav, double speed)

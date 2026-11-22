@@ -1,10 +1,9 @@
 #include "AudioLibRemoteServerBrowser.hpp"
 
 #include "AudioLibRemoteServer.hpp"
-#include "../AudioPreview.hpp"
+#include "AudioLibRemoteServerPreview.hpp"
 #include "../EditorFileDialog.hpp"
 #include "../MediaFiles.hpp"
-#include "../VoiceoverMixer.hpp"
 #include "../../ui/EditorLog.hpp"
 
 #include <QCheckBox>
@@ -25,21 +24,17 @@
 #include <QNetworkReply>
 #include <QProgressBar>
 #include <QPushButton>
-#include <QTemporaryDir>
-#include <QThread>
 #include <QTimer>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 
 #include <algorithm>
 #include <cmath>
-#include <memory>
 #include <optional>
 
 namespace harpia {
 namespace {
 
-constexpr qint64 kPreviewMs = 15000;
 constexpr int kSoundRole = Qt::UserRole;
 
 bool readDuration(const QString &text, std::optional<double> &duration)
@@ -150,7 +145,7 @@ AudioLibRemoteServerBrowser::AudioLibRemoteServerBrowser(const QString &action, 
 
 	auto *buttons = new QHBoxLayout;
 	previewButton_ = new QPushButton(QStringLiteral("Preview"), this);
-	previewButton_->setToolTip(QStringLiteral("Listen to the first 15 seconds of the selected sound."));
+	previewButton_->setToolTip(QStringLiteral("Stream up to 15 seconds of the selected sound from the XA1."));
 	action_ = new QPushButton(action, this);
 	copyErrorDetails_ = new QPushButton(QStringLiteral("Copy error details"), this);
 	copyErrorDetails_->setObjectName(QStringLiteral("xa1CopyErrorDetails"));
@@ -167,17 +162,27 @@ AudioLibRemoteServerBrowser::AudioLibRemoteServerBrowser(const QString &action, 
 	searchDelay_ = new QTimer(this);
 	searchDelay_->setInterval(250);
 	searchDelay_->setSingleShot(true);
-	preview_ = new AudioPreview(this);
-	preview_->setVolume(0.9);
-	previewTimer_ = new QTimer(this);
-	previewTimer_->setInterval(50);
-	connect(previewTimer_, &QTimer::timeout, this, [this]() {
-		if (!preview_->isPlaying() || preview_->positionMs() >= preview_->durationMs())
-			stopPreview();
+	auto &catalog = AudioLibRemoteServer::shared();
+	discoveryTimer_ = new QTimer(this);
+	discoveryTimer_->setInterval(5000);
+	connect(discoveryTimer_, &QTimer::timeout, &catalog, &AudioLibRemoteServer::discover);
+	preview_ = new AudioLibRemoteServerPreview(this);
+	connect(preview_, &AudioLibRemoteServerPreview::started, this, [this]() {
+		status_->setText(QStringLiteral("Playing preview…"));
+		emit previewStarted();
+	});
+	connect(preview_, &AudioLibRemoteServerPreview::finished, this, &AudioLibRemoteServerBrowser::stopPreview);
+	connect(preview_, &AudioLibRemoteServerPreview::failed, this, [this](const QString &message, const QString &report) {
+		stopPreview();
+		status_->setText(message);
+		setErrorReport(report);
 	});
 
 	connect(connection, &QPushButton::clicked, this, &AudioLibRemoteServerBrowser::editConnection);
-	connect(refresh, &QPushButton::clicked, this, [this]() { searchPage(offset_); });
+	connect(refresh, &QPushButton::clicked, this, [this, &catalog]() {
+		searchPage(offset_);
+		catalog.discover();
+	});
 	connect(searchDelay_, &QTimer::timeout, this, [this]() { searchPage(0); });
 	connect(query_, &QLineEdit::returnPressed, this, [this]() { searchPage(0); });
 	connect(query_, &QLineEdit::textChanged, this, &AudioLibRemoteServerBrowser::scheduleSearch);
@@ -185,10 +190,25 @@ AudioLibRemoteServerBrowser::AudioLibRemoteServerBrowser(const QString &action, 
 	connect(direction_, &QComboBox::currentIndexChanged, this, [this]() { searchPage(0); });
 	connect(previous_, &QPushButton::clicked, this, [this]() { searchPage(offset_ - AudioLibRemoteServer::PageSize); });
 	connect(next_, &QPushButton::clicked, this, [this]() { searchPage(offset_ + AudioLibRemoteServer::PageSize); });
-	connect(&AudioLibRemoteServer::shared(), &AudioLibRemoteServer::connectionChanged, this, [this]() {
+	connect(&catalog, &AudioLibRemoteServer::connectionChanged, this, [this, &catalog]() {
 		offset_ = 0;
-		if (isVisible())
+		if (isVisible()) {
 			searchPage(0);
+			if (catalog.autoDiscover())
+				discoveryTimer_->start();
+			else
+				discoveryTimer_->stop();
+		}
+	});
+	connect(&catalog, &AudioLibRemoteServer::discoveryFinished, this, [this, &catalog](bool connected) {
+		if (!isVisible() || !retryAfterDiscovery_ || searchReply_)
+			return;
+		if (connected) {
+			searchPage(offset_);
+			return;
+		}
+		status_->setText(catalog.address().isEmpty() ? catalog.discoveryStatus()
+							   : pageStatus_ + QLatin1Char('\n') + catalog.discoveryStatus());
 	});
 	connect(results_, &QTreeWidget::currentItemChanged, this, [this]() {
 		stopPreview();
@@ -310,11 +330,17 @@ void AudioLibRemoteServerBrowser::showEvent(QShowEvent *event)
 {
 	QWidget::showEvent(event);
 	searchPage(offset_);
+	auto &catalog = AudioLibRemoteServer::shared();
+	if (catalog.autoDiscover()) {
+		discoveryTimer_->start();
+		catalog.discover();
+	}
 }
 
 void AudioLibRemoteServerBrowser::hideEvent(QHideEvent *event)
 {
 	searchDelay_->stop();
+	discoveryTimer_->stop();
 	cancelSearch();
 	stopPreview();
 	QWidget::hideEvent(event);
@@ -332,6 +358,23 @@ void AudioLibRemoteServerBrowser::editConnection()
 	dialog.setWindowTitle(QStringLiteral("XA1 connection"));
 	dialog.setWindowModality(Qt::WindowModal);
 	auto *form = new QFormLayout(&dialog);
+	auto *autoDiscover = new QCheckBox(QStringLiteral("Automatically find XA1"), &dialog);
+	autoDiscover->setObjectName(QStringLiteral("xa1AutoDiscover"));
+	autoDiscover->setChecked(catalog.autoDiscover());
+	form->addRow(autoDiscover);
+	auto *discoveryStatus = new QLabel(&dialog);
+	discoveryStatus->setTextFormat(Qt::PlainText);
+	discoveryStatus->setWordWrap(true);
+	form->addRow(discoveryStatus);
+	const auto updateDiscoveryStatus = [&]() {
+		discoveryStatus->setVisible(autoDiscover->isChecked());
+		discoveryStatus->setText(catalog.discoveryStatus().isEmpty()
+						 ? QStringLiteral("Save to find XA1 through ADB Master.")
+						 : catalog.discoveryStatus());
+	};
+	connect(autoDiscover, &QCheckBox::toggled, &dialog, updateDiscoveryStatus);
+	connect(&catalog, &AudioLibRemoteServer::discoveryFinished, &dialog, updateDiscoveryStatus);
+	updateDiscoveryStatus();
 	auto *address = new QLineEdit(catalog.address().toString(), &dialog);
 	address->setPlaceholderText(QStringLiteral("https://XA1-address:8443"));
 	form->addRow(QStringLiteral("Server address"), address);
@@ -356,6 +399,11 @@ void AudioLibRemoteServerBrowser::editConnection()
 		forgetPassword->setEnabled(keep);
 	};
 	connect(address, &QLineEdit::textChanged, &dialog, updatePassword);
+	connect(&catalog, &AudioLibRemoteServer::connectionChanged, &dialog, [&]() {
+		if (!address->isModified())
+			address->setText(catalog.address().toString());
+		updatePassword();
+	});
 	connect(forgetPassword, &QPushButton::clicked, &dialog, [&]() {
 		forget = true;
 		password->clear();
@@ -381,10 +429,10 @@ void AudioLibRemoteServerBrowser::editConnection()
 	auto *caRow = new QHBoxLayout;
 	caRow->addWidget(certificate);
 	caRow->addWidget(clear);
-	form->addRow(QStringLiteral("XA1 CA certificate"), caRow);
+	form->addRow(QStringLiteral("XA1 certificate"), caRow);
 	connect(certificate, &QPushButton::clicked, &dialog, [&]() {
 		const QString file = editor_dialogs::getOpenFileName(
-			&dialog, QStringLiteral("Select the XA1 network CA certificate"), {},
+			&dialog, QStringLiteral("Select the XA1 device certificate or LAN CA"), {},
 			QStringLiteral("Certificates (*.cer *.crt *.pem);;All files (*)"));
 		if (file.isEmpty())
 			return;
@@ -397,7 +445,7 @@ void AudioLibRemoteServerBrowser::editConnection()
 				loaded = QSslCertificate::fromData(bytes, QSsl::Der);
 		}
 		if (loaded.isEmpty()) {
-			QMessageBox::warning(&dialog, dialog.windowTitle(), QStringLiteral("Could not read that CA certificate."));
+			QMessageBox::warning(&dialog, dialog.windowTitle(), QStringLiteral("Could not read that certificate."));
 			return;
 		}
 		certificates = std::move(loaded);
@@ -411,27 +459,28 @@ void AudioLibRemoteServerBrowser::editConnection()
 		updateCertificate();
 		clear->setEnabled(false);
 	});
-	auto *hint = new QLabel(QStringLiteral("Use the address shown in Servidor XA1. For the LAN certificate, "
-					      "select certificado-rede-xa1.cer."), &dialog);
+	auto *hint = new QLabel(QStringLiteral("Choose the XA1 device certificate or current LAN CA. "
+					      "For manual setup, use the HTTPS address shown in Servidor XA1."), &dialog);
 	hint->setWordWrap(true);
 	form->addRow(hint);
 	auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
 	connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 	connect(buttons, &QDialogButtonBox::accepted, &dialog, [&]() {
 		const QUrl url = AudioLibRemoteServer::serverAddress(address->text());
-		if (url.isEmpty()) {
+		if (url.isEmpty() && (!autoDiscover->isChecked() || !address->text().trimmed().isEmpty())) {
 			QMessageBox::warning(&dialog, dialog.windowTitle(),
 					     QStringLiteral("Enter the HTTPS address shown in Servidor XA1."));
 			return;
 		}
 		const QString secret = password->text().isEmpty() && canKeepPassword() ? catalog.password()
 										     : password->text();
-		if (!catalog.setConnection(url, certificates, secret, certificateName)) {
+		if (!catalog.setConnection(url, certificates, secret, certificateName, autoDiscover->isChecked())) {
 			QMessageBox::warning(&dialog, dialog.windowTitle(),
 					     QStringLiteral("Could not save the XA1 connection for this user."));
 			return;
 		}
 		dialog.accept();
+		catalog.discover();
 	});
 	form->addRow(buttons);
 	dialog.setMinimumWidth(440);
@@ -449,6 +498,7 @@ void AudioLibRemoteServerBrowser::cancelSearch()
 
 void AudioLibRemoteServerBrowser::scheduleSearch()
 {
+	retryAfterDiscovery_ = false;
 	cancelSearch();
 	results_->clear();
 	total_ = offset_ = 0;
@@ -458,6 +508,7 @@ void AudioLibRemoteServerBrowser::scheduleSearch()
 
 void AudioLibRemoteServerBrowser::searchPage(int offset)
 {
+	retryAfterDiscovery_ = false;
 	searchDelay_->stop();
 	cancelSearch();
 	stopPreview();
@@ -483,8 +534,14 @@ void AudioLibRemoteServerBrowser::searchPage(int offset)
 
 	auto &catalog = AudioLibRemoteServer::shared();
 	if (!filterError.isEmpty() || catalog.address().isEmpty()) {
-		pageStatus_ = !filterError.isEmpty() ? filterError
-						    : QStringLiteral("Set up the XA1 in Connection… to browse sounds.");
+		retryAfterDiscovery_ = filterError.isEmpty() && catalog.autoDiscover();
+		pageStatus_ = filterError;
+		if (pageStatus_.isEmpty()) {
+			pageStatus_ = retryAfterDiscovery_ ? catalog.discoveryStatus()
+							   : QStringLiteral("Set up the XA1 in Connection… to browse sounds.");
+			if (pageStatus_.isEmpty())
+				pageStatus_ = QStringLiteral("Looking for the XA1 on Wi-Fi…");
+		}
 		status_->setText(pageStatus_);
 		updateActions();
 		return;
@@ -500,6 +557,9 @@ void AudioLibRemoteServerBrowser::searchPage(int offset)
 		searchReply_.clear();
 		AudioLibRemoteServer::Failure failure;
 		const AudioLibRemoteServer::Page page = catalog.readPage(*reply, failure);
+		const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+		retryAfterDiscovery_ = catalog.autoDiscover() && !failure.message.isEmpty() &&
+				       (httpStatus == 0 || httpStatus == 503);
 		total_ = page.total;
 		if (failure.message.isEmpty() && offset_ > 0 && offset_ >= total_) {
 			searchPage(total_ == 0 ? 0 : ((total_ - 1) / AudioLibRemoteServer::PageSize) * AudioLibRemoteServer::PageSize);
@@ -563,21 +623,14 @@ void AudioLibRemoteServerBrowser::setErrorReport(const QString &report)
 
 void AudioLibRemoteServerBrowser::stopPreview()
 {
-	++previewGeneration_;
-	const QPointer<QNetworkReply> reply = previewReply_;
-	previewReply_.clear();
-	if (reply)
-		reply->abort();
-	previewTimer_->stop();
-	preview_->clear();
-	previewing_ = false;
+	preview_->stop();
 	previewButton_->setText(QStringLiteral("Preview"));
 	status_->setText(pageStatus_);
 }
 
 void AudioLibRemoteServerBrowser::togglePreview()
 {
-	if (previewing_) {
+	if (preview_->isActive()) {
 		stopPreview();
 		return;
 	}
@@ -585,55 +638,9 @@ void AudioLibRemoteServerBrowser::togglePreview()
 	if (sound.downloadUrl.isEmpty())
 		return;
 	setErrorReport({});
-	const auto temporary = std::make_shared<QTemporaryDir>();
-	if (!temporary->isValid()) {
-		status_->setText(QStringLiteral("Could not create a temporary folder for the preview."));
-		return;
-	}
-	previewing_ = true;
 	previewButton_->setText(QStringLiteral("Stop Preview"));
-	status_->setText(QStringLiteral("Loading preview…"));
-	const quint64 generation = ++previewGeneration_;
-	QString error;
-	previewReply_ = AudioLibRemoteServer::shared().download(sound, temporary->path(), this,
-		[this, temporary, generation](const QString &file, const AudioLibRemoteServer::Failure &failure) {
-			if (generation != previewGeneration_)
-				return;
-			previewReply_.clear();
-			if (file.isEmpty()) {
-				stopPreview();
-				status_->setText(failure.message);
-				setErrorReport(failure.report);
-				return;
-			}
-			auto samples = std::make_shared<std::vector<float>>();
-			auto *worker = QThread::create([temporary, file, samples]() {
-				*samples = VoiceoverMixer::decodePreview(file, kPreviewMs);
-			});
-			connect(worker, &QThread::finished, worker, &QObject::deleteLater);
-			connect(worker, &QThread::finished, this, [this, samples, generation]() {
-				if (generation != previewGeneration_)
-					return;
-				if (samples->empty() || !AudioPreview::available()) {
-					stopPreview();
-					status_->setText(samples->empty() ? QStringLiteral("Could not decode this sound.")
-									  : QStringLiteral("No audio output device."));
-					return;
-				}
-				emit previewStarted();
-				preview_->setBuffer(std::move(*samples));
-				preview_->start(0);
-				status_->setText(preview_->durationMs() >= kPreviewMs
-							 ? QStringLiteral("Playing the first 15 seconds…")
-							 : QStringLiteral("Playing preview…"));
-				previewTimer_->start();
-			});
-			worker->start();
-		}, error);
-	if (!previewReply_) {
-		stopPreview();
-		status_->setText(error);
-	}
+	status_->setText(QStringLiteral("Buffering preview…"));
+	preview_->start(sound);
 }
 
 QString AudioLibRemoteServerBrowser::importSound(QWidget *parent, const AudioLibRemoteServerSound &sound)

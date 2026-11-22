@@ -2,8 +2,6 @@
 
 #ifdef Q_OS_WIN
 #include "AudioLibRemoteServerWindowsTrust.hpp"
-
-#include <QHostAddress>
 #endif
 
 #include "../MediaFiles.hpp"
@@ -14,7 +12,9 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
+#include <QEventLoop>
 #include <QFileInfo>
+#include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -24,14 +24,19 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QRegularExpression>
+#include <QSet>
 #include <QSettings>
 #include <QSslConfiguration>
 #include <QSslError>
+#include <QSslKey>
 #include <QSslSocket>
 #include <QStandardPaths>
 #include <QTemporaryFile>
+#include <QThread>
+#include <QTimer>
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 
 namespace harpia {
@@ -49,6 +54,75 @@ QSettings connectionSettings()
 			 QStringLiteral("Harpia"), QStringLiteral("Recorder"));
 }
 
+bool isDeviceHostname(const QString &name)
+{
+	static const QRegularExpression pattern(QStringLiteral(R"(\Axa1-[0-9a-f]{16}\.local\z)"));
+	return pattern.match(name).hasMatch();
+}
+
+QString deviceHostname(const QByteArray &key)
+{
+	if (key.size() != 32)
+		return {};
+	return QStringLiteral("xa1-%1.local").arg(QString::fromLatin1(key.first(8).toHex()));
+}
+
+QByteArray xa1DeviceKey(const QSslCertificate &certificate)
+{
+	const QByteArray publicKey = certificate.publicKey().toDer();
+	if (publicKey.isEmpty())
+		return {};
+	const QByteArray key = QCryptographicHash::hash(publicKey, QCryptographicHash::Sha256);
+	const auto names = certificate.subjectAlternativeNames().values(QSsl::DnsEntry);
+	return names.contains(deviceHostname(key), Qt::CaseInsensitive) ? key : QByteArray{};
+}
+
+QByteArray selectedDeviceKey(const QList<QSslCertificate> &certificates)
+{
+	return certificates.size() == 1 ? xa1DeviceKey(certificates.first()) : QByteArray{};
+}
+
+bool missingIssuer(const QSslError &error)
+{
+	switch (error.error()) {
+	case QSslError::UnableToGetIssuerCertificate:
+	case QSslError::UnableToGetLocalIssuerCertificate:
+	case QSslError::UnableToVerifyFirstCertificate:
+	case QSslError::SelfSignedCertificate:
+	case QSslError::SelfSignedCertificateInChain:
+	case QSslError::CertificateUntrusted:
+		return true;
+	default:
+		return false;
+	}
+}
+
+struct DiscoveryEndpoint {
+	QUrl address;
+	QString hostname;
+};
+
+QList<DiscoveryEndpoint> discoveryEndpoints(const QJsonArray &rows, const QString &wanted)
+{
+	QList<DiscoveryEndpoint> endpoints;
+	for (const auto &value : rows) {
+		const auto row = value.toObject();
+		const auto hostname = row.value(QStringLiteral("hostname")).toString();
+		const QHostAddress ip(row.value(QStringLiteral("address")).toString());
+		const int port = row.value(QStringLiteral("panelPort")).toInt();
+		if (!isDeviceHostname(hostname) || (!wanted.isEmpty() && hostname != wanted) ||
+		    ip.protocol() != QAbstractSocket::IPv4Protocol || ip.isLoopback() || ip.isMulticast() ||
+		    ip == QHostAddress::AnyIPv4 || ip == QHostAddress::Broadcast || port <= 0 || port > 65535)
+			continue;
+		QUrl address;
+		address.setScheme(QStringLiteral("https"));
+		address.setHost(ip.toString());
+		address.setPort(port);
+		endpoints.append({address, hostname});
+	}
+	return endpoints;
+}
+
 QString certificateError(const QList<QSslError> &errors)
 {
 	const auto has = [&errors](QSslError::SslError reason) {
@@ -59,7 +133,7 @@ QString certificateError(const QList<QSslError> &errors)
 		return QStringLiteral("The XA1 certificate does not match this address. Copy the HTTPS address shown in Servidor XA1.");
 	if (has(QSslError::CertificateExpired) || has(QSslError::CertificateNotYetValid))
 		return QStringLiteral("The XA1 certificate is outside its validity dates. Check the clocks on the XA1 and this PC.");
-	return QStringLiteral("Could not verify XA1 HTTPS. In Connection…, select certificado-rede-xa1.cer.");
+	return QStringLiteral("Could not verify XA1 HTTPS. Choose its device certificate or current LAN CA in Connection….");
 }
 
 template<typename Enum>
@@ -128,13 +202,13 @@ QString transportError(const QNetworkReply &reply)
 	}
 }
 
-QString requestError(const QNetworkReply &reply)
+QString requestError(const QNetworkReply &reply, int expectedStatus = 200)
 {
 	const QString tlsError = reply.property(kTlsError).toString();
 	if (!tlsError.isEmpty())
 		return tlsError;
 	const int status = reply.attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-	if (reply.error() == QNetworkReply::NoError && status == 200)
+	if (reply.error() == QNetworkReply::NoError && status == expectedStatus)
 		return {};
 	if (status == 401)
 		return QStringLiteral("Enter the XA1 password in Connection…");
@@ -144,7 +218,7 @@ QString requestError(const QNetworkReply &reply)
 		return QStringLiteral("The XA1 catalog is getting ready. Try Refresh in a moment.");
 	if (reply.error() == QNetworkReply::SslHandshakeFailedError)
 		return QStringLiteral("XA1 HTTPS failed. %1").arg(transportError(reply));
-	if (status == 200)
+	if (status == expectedStatus)
 		return QStringLiteral("The XA1 transfer did not complete. %1").arg(transportError(reply));
 	if (status != 0)
 		return QStringLiteral("The XA1 replied with HTTP %1.").arg(status);
@@ -218,11 +292,17 @@ AudioLibRemoteServer::AudioLibRemoteServer(QObject *parent) : QObject(parent)
 		address_ = serverAddress(saved.value(QStringLiteral("address")).toString());
 		certificates_ = QSslCertificate::fromData(saved.value(QStringLiteral("caCertificates")).toByteArray());
 		certificateName_ = saved.value(QStringLiteral("certificateName")).toString();
+		autoDiscover_ = saved.value(QStringLiteral("autoDiscover"), true).toBool();
+		deviceKey_ = saved.value(QStringLiteral("deviceKey")).toByteArray();
+		if (deviceKey_.size() != 32)
+			deviceKey_.clear();
 		const QByteArray sealed = saved.value(QStringLiteral("sealedPassword")).toByteArray();
 		password_ = QString::fromUtf8(SecretStore::unsealForUser(sealed));
 	}
 	network_.setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
 	network_.setAutoDeleteReplies(true);
+	discoveryNetwork_.setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
+	discoveryNetwork_.setAutoDeleteReplies(true);
 }
 
 QUrl AudioLibRemoteServer::serverAddress(QString address)
@@ -243,11 +323,27 @@ QUrl AudioLibRemoteServer::serverAddress(QString address)
 }
 
 bool AudioLibRemoteServer::setConnection(const QUrl &address, const QList<QSslCertificate> &certificates,
-			       const QString &password, const QString &certificateName)
+			       const QString &password, const QString &certificateName, bool autoDiscover)
+{
+	const QPointer<QNetworkReply> pending = discoveryReply_;
+	discoveryReply_.clear();
+	if (pending)
+		pending->abort();
+
+	const QByteArray key = address == address_ && certificates == certificates_ ? deviceKey_ : QByteArray{};
+	discoveryStatus_.clear();
+	return storeConnection(address, certificates, password, certificateName, autoDiscover, key);
+}
+
+bool AudioLibRemoteServer::storeConnection(const QUrl &address, const QList<QSslCertificate> &certificates,
+					  const QString &password, const QString &certificateName,
+					  bool autoDiscover, const QByteArray &deviceKey)
 {
 	QVariantMap saved;
 	saved.insert(QStringLiteral("address"), address.toString());
 	saved.insert(QStringLiteral("certificateName"), certificateName);
+	saved.insert(QStringLiteral("autoDiscover"), autoDiscover);
+	saved.insert(QStringLiteral("deviceKey"), deviceKey);
 	QByteArray pem;
 	for (const QSslCertificate &certificate : certificates)
 		pem += certificate.toPem();
@@ -272,9 +368,118 @@ bool AudioLibRemoteServer::setConnection(const QUrl &address, const QList<QSslCe
 	certificates_ = certificates;
 	certificateName_ = certificateName;
 	password_ = password;
+	autoDiscover_ = autoDiscover;
+	deviceKey_ = deviceKey;
 	network_.clearAccessCache();
 	emit connectionChanged();
 	return true;
+}
+
+void AudioLibRemoteServer::discover()
+{
+	if (!autoDiscover_ || discoveryReply_)
+		return;
+
+	QNetworkRequest request(QUrl(QStringLiteral("http://127.0.0.1:3000/api/xa1")));
+	request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+	request.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
+	request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+	request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+	request.setTransferTimeout(7000);
+	auto *reply = discoveryNetwork_.get(request);
+	discoveryReply_ = reply;
+	constexpr qint64 maxDiscoveryBytes = 16 * 1024;
+	reply->setReadBufferSize(maxDiscoveryBytes + 1);
+	connect(reply, &QIODevice::readyRead, reply, [reply] {
+		if (reply->bytesAvailable() > maxDiscoveryBytes)
+			reply->abort();
+	});
+	connect(reply, &QNetworkReply::finished, this, [this, reply] {
+		if (discoveryReply_ != reply)
+			return;
+		discoveryReply_.clear();
+		if (reply->error() != QNetworkReply::NoError ||
+		    reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 200) {
+			finishDiscovery(false, QStringLiteral("Start ADB Master to find the XA1 on Wi-Fi."));
+			return;
+		}
+		const auto data = QJsonDocument::fromJson(reply->readAll()).object().value(QStringLiteral("data"));
+		if (!data.isArray()) {
+			finishDiscovery(false, QStringLiteral("ADB Master returned an invalid XA1 discovery response."));
+			return;
+		}
+
+		const QByteArray key = deviceKey_.isEmpty() ? selectedDeviceKey(certificates_) : deviceKey_;
+		QString wanted = deviceHostname(key);
+		if (wanted.isEmpty() && isDeviceHostname(address_.host()))
+			wanted = address_.host();
+		const auto candidates = discoveryEndpoints(data.toArray(), wanted);
+		if (candidates.isEmpty()) {
+			finishDiscovery(false, wanted.isEmpty() ? QStringLiteral("Looking for the XA1 on Wi-Fi…")
+							       : QStringLiteral("Looking for your XA1 on Wi-Fi…"));
+			return;
+		}
+		const auto previous = std::find_if(candidates.cbegin(), candidates.cend(), [this](const auto &endpoint) {
+			return endpoint.address == address_;
+		});
+		if (previous != candidates.cend()) {
+			probeDevice(previous->address, previous->hostname, key);
+			return;
+		}
+		QSet<QString> devices;
+		for (const auto &endpoint : candidates)
+			devices.insert(endpoint.hostname);
+		if (devices.size() > 1) {
+			finishDiscovery(false, QStringLiteral("More than one XA1 found. Enter your phone’s address in Connection…."));
+			return;
+		}
+		const auto &candidate = candidates.first();
+		if (wanted.isEmpty() && !address_.isEmpty() && !password_.isEmpty()) {
+			// A legacy password is tied to its original address until we can pair that device.
+			finishDiscovery(false, QStringLiteral("XA1 found at %1. Enter that address and its password in Connection….")
+						       .arg(candidate.address.toString()));
+			return;
+		}
+		probeDevice(candidate.address, candidate.hostname, key);
+	});
+}
+
+void AudioLibRemoteServer::probeDevice(const QUrl &address, const QString &hostname, const QByteArray &deviceKey)
+{
+	QUrl target = address;
+	target.setPath(QStringLiteral("/-/connection"));
+	// Discovery never carries credentials. Each subsequent catalog or media request checks the device key.
+	auto *reply = get(network_, target, QStringLiteral("XA1 discovery"), {certificates_, certificateName_, {}, deviceKey});
+	discoveryReply_ = reply;
+	QTimer::singleShot(5000, reply, [reply] {
+		if (!reply->isFinished())
+			reply->abort();
+	});
+	connect(reply, &QNetworkReply::finished, this, [this, reply, address, hostname, deviceKey] {
+		if (discoveryReply_ != reply)
+			return;
+		discoveryReply_.clear();
+		const QByteArray key = xa1DeviceKey(reply->sslConfiguration().peerCertificate());
+		if (reply->error() != QNetworkReply::NoError || reply->property(kTlsError).isValid() ||
+		    reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 204 ||
+		    reply->rawHeader("X-XA1-Host") != hostname.toLatin1() || deviceHostname(key) != hostname ||
+		    (!deviceKey.isEmpty() && deviceKey != key)) {
+			finishDiscovery(false, QStringLiteral("XA1 found. Check its device certificate or current LAN CA in Connection…."));
+			return;
+		}
+		if ((address != address_ || key != deviceKey_) &&
+		    !storeConnection(address, certificates_, password_, certificateName_, true, key)) {
+			finishDiscovery(false, QStringLiteral("Could not save the discovered XA1 connection."));
+			return;
+		}
+		finishDiscovery(true, QStringLiteral("Connected to XA1 at %1.").arg(address.host()));
+	});
+}
+
+void AudioLibRemoteServer::finishDiscovery(bool connected, const QString &status)
+{
+	discoveryStatus_ = status;
+	emit discoveryFinished(connected);
 }
 
 bool AudioLibRemoteServer::isSameServer(const QUrl &url) const
@@ -286,81 +491,107 @@ bool AudioLibRemoteServer::isSameServer(const QUrl &url) const
 
 QNetworkReply *AudioLibRemoteServer::get(const QUrl &url, const QString &operation)
 {
+	return get(network_, url, operation, {certificates_, certificateName_, password_, deviceKey_});
+}
+
+QNetworkReply *AudioLibRemoteServer::get(QNetworkAccessManager &network, const QUrl &url, const QString &operation,
+					const Credentials &credentials, const QByteArray &range)
+{
+	const QByteArray configuredKey = selectedDeviceKey(credentials.certificates);
+	const QByteArray pin = credentials.deviceKey.isEmpty() ? configuredKey : credentials.deviceKey;
 	QNetworkRequest request(url);
 	request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
 	request.setTransferTimeout(15000);
 	request.setRawHeader("Accept-Encoding", "identity");
-	if (!password_.isEmpty())
-		request.setRawHeader("Authorization", "Basic " + (QByteArray("xa1:") + password_.toUtf8()).toBase64());
-	if (!certificates_.isEmpty()) {
+	if (!range.isEmpty())
+		request.setRawHeader("Range", range);
+	if (!credentials.password.isEmpty())
+		request.setRawHeader("Authorization", "Basic " + (QByteArray("xa1:") + credentials.password.toUtf8()).toBase64());
+	if (configuredKey.isEmpty() && !credentials.certificates.isEmpty()) {
 		QSslConfiguration ssl = request.sslConfiguration();
-		ssl.addCaCertificates(certificates_);
+		ssl.addCaCertificates(credentials.certificates);
 		request.setSslConfiguration(ssl);
 	}
-	QNetworkAccessManager *manager = &network_;
+	bool verifyIp = false;
 #ifdef Q_OS_WIN
-	if (!certificates_.isEmpty() && QSslSocket::activeBackend() == QLatin1String("schannel") &&
-	    !QHostAddress(url.host()).isNull()) {
-		// Qt can retain certificate decisions on pooled connections. Give each
-		// request eligible for Schannel revalidation its own connection.
-		manager = new QNetworkAccessManager(this);
-		manager->setProxy(network_.proxy());
+	verifyIp = configuredKey.isEmpty() && !credentials.certificates.isEmpty() &&
+		   QSslSocket::activeBackend() == QLatin1String("schannel") && !QHostAddress(url.host()).isNull();
+#endif
+	QNetworkAccessManager *manager = &network;
+	if (verifyIp || !pin.isEmpty()) {
+		// Qt may reuse TLS decisions on a pooled connection. Check each request before sending HTTP.
+		manager = new QNetworkAccessManager(&network);
+		manager->setProxy(network.proxy());
 		manager->setAutoDeleteReplies(true);
 	}
-#endif
 	auto *reply = manager->get(request);
-	if (manager != &network_) {
+	if (manager != &network) {
 		connect(reply, &QNetworkReply::finished, manager, &QObject::deleteLater);
-#ifdef Q_OS_WIN
-		connect(reply, &QNetworkReply::encrypted, reply, [reply, savedAuthorities = certificates_]() {
-			// Check the saved CA and the current peer before every connection
-			// can send an HTTP request, including Qt's internal retries.
-			if (!reply->property(kTlsError).isValid() &&
-			    verifyAudioLibRemoteServerCertificate(reply->url(), reply->sslConfiguration(), savedAuthorities))
+		connect(reply, &QNetworkReply::encrypted, reply, [reply, pin, verifyIp, authorities = credentials.certificates] {
+			if (reply->property(kTlsError).isValid()) {
+				reply->abort();
 				return;
-			if (!reply->property(kTlsError).isValid()) {
+			}
+			if (!pin.isEmpty() && xa1DeviceKey(reply->sslConfiguration().peerCertificate()) != pin) {
+				reply->setProperty(kTlsError, QStringLiteral("The XA1 device key has changed. Check its certificate in Connection…."));
+				reply->abort();
+				return;
+			}
+#ifdef Q_OS_WIN
+			if (verifyIp && !verifyAudioLibRemoteServerCertificate(reply->url(), reply->sslConfiguration(), authorities)) {
 				reply->setProperty(kTlsError, QStringLiteral("Could not verify the XA1 certificate for the saved CA and IP address."));
 				reply->setProperty(kTlsIssues, QStringList{QStringLiteral("  Windows did not verify the peer against the saved XA1 CA and IP.")});
+				reply->abort();
 			}
-			reply->abort();
-		});
+#else
+			Q_UNUSED(verifyIp);
+			Q_UNUSED(authorities);
 #endif
+		});
 	}
 	// Snapshot only shareable connection settings. A reply can finish after
 	// the user has edited the connection that produced it.
 	QStringList details{
 		QStringLiteral("Operation: %1").arg(operation),
 		QStringLiteral("Server: %1").arg(serverOrigin(url)),
-		QStringLiteral("Password configured: %1").arg(password_.isEmpty() ? QStringLiteral("No")
-									      : QStringLiteral("Yes")),
+		QStringLiteral("Password configured: %1")
+			.arg(credentials.password.isEmpty() ? QStringLiteral("No") : QStringLiteral("Yes")),
 		QStringLiteral("TLS backend: %1").arg(QSslSocket::activeBackend()),
 	};
-	if (certificates_.isEmpty()) {
+	if (credentials.certificates.isEmpty()) {
 		details << QStringLiteral("Configured trust: system certificates");
 	} else {
 		details << QStringLiteral("Selected certificate file: %1")
-				   .arg(certificateName_.isEmpty() ? QStringLiteral("(name unavailable)")
-								  : QFileInfo(certificateName_).fileName().simplified());
-		for (const QSslCertificate &certificate : certificates_)
+			   .arg(credentials.certificateName.isEmpty()
+					? QStringLiteral("(name unavailable)")
+					: QFileInfo(credentials.certificateName).fileName().simplified());
+		for (const QSslCertificate &certificate : credentials.certificates)
 			details.append(certificateDetails(QStringLiteral("Configured certificate:"), certificate));
 	}
 	reply->setProperty(kRequestDetails, details);
 	connect(reply, &QNetworkReply::sslErrors, reply,
-		[reply, savedAuthorities = certificates_, verifyIp = manager != &network_](const QList<QSslError> &errors) {
+		[reply, pin, configuredKey, verifyIp, authorities = credentials.certificates](const QList<QSslError> &errors) {
 		if (errors.isEmpty())
 			return;
-#ifdef Q_OS_WIN
-		if (verifyIp &&
-		    verifyAudioLibRemoteServerCertificate(reply->url(), reply->sslConfiguration(), savedAuthorities, errors)) {
+		// A selected device certificate can be renewed with the same key at a new IP.
+		// Qt still checks the IP, validity dates and all other certificate errors.
+		if (!configuredKey.isEmpty() && configuredKey == pin &&
+		    xa1DeviceKey(reply->sslConfiguration().peerCertificate()) == pin &&
+		    std::all_of(errors.cbegin(), errors.cend(), missingIssuer)) {
 			reply->ignoreSslErrors(errors);
 			return;
 		}
-		if (verifyIp)
-			reply->ignoreSslErrors(QList<QSslError>{});
+#ifdef Q_OS_WIN
+		if (verifyIp &&
+		    verifyAudioLibRemoteServerCertificate(reply->url(), reply->sslConfiguration(), authorities, errors)) {
+			reply->ignoreSslErrors(errors);
+			return;
+		}
 #else
-		Q_UNUSED(savedAuthorities);
-		Q_UNUSED(verifyIp);
+		Q_UNUSED(authorities);
 #endif
+		if (verifyIp || !pin.isEmpty())
+			reply->ignoreSslErrors(QList<QSslError>{});
 		reply->setProperty(kTlsError, certificateError(errors));
 		QStringList issues;
 		for (const QSslError &error : errors) {
@@ -435,12 +666,93 @@ AudioLibRemoteServer::Page AudioLibRemoteServer::readPage(QNetworkReply &reply, 
 		if (sound.name.startsWith(QLatin1String("._")) || sound.path.contains(QLatin1String("__MACOSX/")) ||
 		    !isAudioFile(sound.name) || !isSameServer(sound.downloadUrl) || sound.path.isEmpty())
 			continue;
+		const QString listenUrl = row.value(QStringLiteral("listenUrl")).toString();
+		if (!listenUrl.isEmpty()) {
+			const QUrl listen = reply.url().resolved(QUrl(listenUrl));
+			if (isSameServer(listen))
+				sound.listenUrl = listen;
+		}
 		sound.sizeBytes = row.value(QStringLiteral("sizeBytes")).toInteger(-1);
 		sound.durationSeconds = row.value(QStringLiteral("durationSeconds")).toDouble(-1);
 		sound.durationExact = row.value(QStringLiteral("durationExact")).toBool();
 		page.sounds.append(std::move(sound));
 	}
 	return page;
+}
+
+AudioLibRemoteServer::ReadPreviewRange AudioLibRemoteServer::previewSource(const AudioLibRemoteServerSound &sound) const
+{
+	// Harpia can decode some formats for which XA1 publishes only a download URL.
+	// The file endpoint supports byte ranges for both modes.
+	const QUrl url = sound.listenUrl.isEmpty() ? sound.downloadUrl : sound.listenUrl;
+	if (!isSameServer(url))
+		return {};
+
+	return [url, credentials = Credentials{certificates_, certificateName_, password_, deviceKey_}](
+		       QNetworkAccessManager &network, qint64 offset) -> PreviewRange {
+		if (offset < 0)
+			return {{}, 0, {QStringLiteral("Invalid XA1 audio offset."), {}}};
+		constexpr qint64 rangeSize = 256 * 1024;
+		const qint64 last = offset + std::min(rangeSize - 1, std::numeric_limits<qint64>::max() - offset);
+		const qint64 capacity = last - offset + 1;
+		const QByteArray range = "bytes=" + QByteArray::number(offset) + "-" + QByteArray::number(last);
+		auto *reply = get(network, url, QStringLiteral("Stream preview"), credentials, range);
+		reply->setReadBufferSize(capacity + 1);
+
+		QEventLoop wait;
+		QTimer cancel;
+		bool oversized = false;
+		const auto status = [reply] { return reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt(); };
+		connect(reply, &QNetworkReply::metaDataChanged, &wait, [reply, status] {
+			if (status() == 200)
+				reply->abort(); // server ignored Range
+		});
+		connect(reply, &QIODevice::readyRead, &wait, [&] {
+			if (reply->bytesAvailable() > capacity) {
+				oversized = true;
+				reply->abort();
+			}
+		});
+		connect(&cancel, &QTimer::timeout, &wait, [reply] {
+			if (QThread::currentThread()->isInterruptionRequested())
+				reply->abort();
+		});
+		PreviewRange result;
+		const auto finish = [&] {
+			QString error = requestError(*reply, 206);
+			if (status() == 200)
+				error = QStringLiteral("The XA1 did not accept the requested audio byte range.");
+			else if (oversized)
+				error = QStringLiteral("The XA1 sent more audio data than requested.");
+			if (error.isEmpty()) {
+				static const QRegularExpression rangePattern(QStringLiteral(R"(^bytes ([0-9]+)-([0-9]+)/([0-9]+)$)"));
+				const auto match = rangePattern.match(QString::fromLatin1(reply->rawHeader("Content-Range")));
+				bool firstOk = false, lastOk = false, sizeOk = false;
+				const qint64 first = match.captured(1).toLongLong(&firstOk);
+				const qint64 end = match.captured(2).toLongLong(&lastOk);
+				const qint64 size = match.captured(3).toLongLong(&sizeOk);
+				const QByteArray encoding = reply->rawHeader("Content-Encoding");
+				if (!firstOk || !lastOk || !sizeOk || first != offset || end < first || size <= end ||
+				    end != std::min(last, size - 1) || reply->bytesAvailable() != end - first + 1 ||
+				    (!encoding.isEmpty() && encoding.toLower() != "identity")) {
+					error = QStringLiteral("The XA1 returned an invalid audio byte range.");
+				} else {
+					result.bytes = reply->readAll();
+					result.size = size;
+				}
+			}
+			if (!error.isEmpty())
+				result.failure = describeFailure(*reply, error);
+			wait.quit();
+		};
+		connect(reply, &QNetworkReply::finished, &wait, finish);
+		cancel.start(25);
+		if (reply->isFinished())
+			finish();
+		else
+			wait.exec();
+		return result;
+	};
 }
 
 QString AudioLibRemoteServer::importsDir()

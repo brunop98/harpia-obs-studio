@@ -47,6 +47,7 @@
 #include "BatchExport.hpp"
 #include "FlowLayout.hpp"
 #include "InspectorSection.hpp"
+#include "InspectorTextVariations.hpp"
 #include "ToolbarLayout.hpp"
 #include "timeline/TextVariations.hpp"
 #include "VariationSampling.hpp"
@@ -1667,6 +1668,7 @@ VideoEditorWindow::VideoEditorWindow(const QString &inPath, const QStringList &l
 	// Portrait clips leave wide black bars beside the preview; this panel puts
 	// that space to work as a live clip inspector.
 	inspector_ = new QWidget(this);
+	installInspectorTextVariations(inspector_);
 	// 180 was narrow enough to clip the value fields, the Save/Save As row and
 	// several hints, leaving a horizontal scrollbar to reach them.
 	inspector_->setMinimumWidth(inspectorParams_.minWidth);

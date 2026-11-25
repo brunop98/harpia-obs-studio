@@ -273,6 +273,8 @@ target_sources(
     editor/FrameSeeker.hpp
     editor/ClipExporter.cpp
     editor/NumberedCover.hpp
+    editor/InspectorTextVariations.cpp
+    editor/InspectorTextVariations.hpp
     # Text to speech: the window, the services, the narration's audio and its
     # linked place on the timeline.
     editor/tts/TtsDialog.cpp

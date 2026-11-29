@@ -87,9 +87,6 @@ void gs_enum_adapters(bool (*callback)(void *param, const char *name, uint32_t i
 	callback(param, "Default", 0);
 }
 
-extern void gs_init_image_deps(void);
-extern void gs_free_image_deps(void);
-
 bool load_graphics_imports(struct gs_exports *exports, void *module, const char *module_name);
 
 static bool graphics_init_immediate_vb(struct graphics_subsystem *graphics)
@@ -190,7 +187,6 @@ static bool graphics_init(struct graphics_subsystem *graphics)
 
 	graphics->exports.device_leave_context(graphics->device);
 
-	gs_init_image_deps();
 	thread_graphics = NULL;
 	return true;
 }
@@ -268,8 +264,6 @@ void gs_destroy(graphics_t *graphics)
 	if (graphics->module)
 		os_dlclose(graphics->module);
 	bfree(graphics);
-
-	gs_free_image_deps();
 }
 
 void gs_enter_context(graphics_t *graphics)
@@ -934,22 +928,6 @@ gs_shader_t *gs_pixelshader_create_from_file(const char *file, char **error_stri
 	bfree(file_string);
 
 	return shader;
-}
-
-gs_texture_t *gs_texture_create_from_file(const char *file)
-{
-	enum gs_color_format format;
-	uint32_t cx;
-	uint32_t cy;
-	uint8_t *data = gs_create_texture_file_data(file, &format, &cx, &cy);
-	gs_texture_t *tex = NULL;
-
-	if (data) {
-		tex = gs_texture_create(cx, cy, format, 1, (const uint8_t **)&data, 0);
-		bfree(data);
-	}
-
-	return tex;
 }
 
 static inline void assign_sprite_rect(float *start, float *end, float size, bool flip)

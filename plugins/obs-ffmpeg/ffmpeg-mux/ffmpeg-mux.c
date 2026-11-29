@@ -29,7 +29,6 @@
 #include <util/threading.h>
 #include <util/platform.h>
 #include <util/deque.h>
-#include <util/dstr.h>
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
@@ -42,8 +41,6 @@
 #define AVIO_BUFFER_SIZE 65536
 
 /* ------------------------------------------------------------------------- */
-
-static char *global_stream_key = "";
 
 struct resize_buf {
 	uint8_t *buf;
@@ -78,13 +75,10 @@ static inline void resize_buf_free(struct resize_buf *rb)
 
 struct main_params {
 	char *file;
-	/* printable_file is file with any stream key information removed */
-	struct dstr printable_file;
 	int has_video;
 	int tracks;
 	char *vcodec;
 	int vbitrate;
-	int gop;
 	int width;
 	int height;
 	int fps_num;
@@ -152,21 +146,6 @@ struct ffmpeg_mux {
 	struct io_buffer io;
 };
 
-#define SRT_PROTO "srt"
-#define UDP_PROTO "udp"
-#define TCP_PROTO "tcp"
-#define HTTP_PROTO "http"
-#define RIST_PROTO "rist"
-
-static bool ffmpeg_mux_is_network(struct ffmpeg_mux *ffm)
-{
-	return !strncmp(ffm->params.file, SRT_PROTO, sizeof(SRT_PROTO) - 1) ||
-	       !strncmp(ffm->params.file, UDP_PROTO, sizeof(UDP_PROTO) - 1) ||
-	       !strncmp(ffm->params.file, TCP_PROTO, sizeof(TCP_PROTO) - 1) ||
-	       !strncmp(ffm->params.file, HTTP_PROTO, sizeof(HTTP_PROTO) - 1) ||
-	       !strncmp(ffm->params.file, RIST_PROTO, sizeof(RIST_PROTO) - 1);
-}
-
 static void header_free(struct header *header)
 {
 	free(header->data);
@@ -177,13 +156,9 @@ static void free_avformat(struct ffmpeg_mux *ffm)
 	if (ffm->output) {
 		avcodec_free_context(&ffm->video_ctx);
 
-		if ((ffm->output->oformat->flags & AVFMT_NOFILE) == 0) {
-			if (!ffmpeg_mux_is_network(ffm)) {
-				av_free(ffm->output->pb->buffer);
-				avio_context_free(&ffm->output->pb);
-			} else {
-				avio_close(ffm->output->pb);
-			}
+		if (ffm->output->pb) {
+			av_free(ffm->output->pb->buffer);
+			avio_context_free(&ffm->output->pb);
 		}
 
 		avformat_free_context(ffm->output);
@@ -208,8 +183,7 @@ static void ffmpeg_mux_free(struct ffmpeg_mux *ffm)
 		av_write_trailer(ffm->output);
 	}
 
-	// If we're writing to a file with the deque, shut it
-	// down gracefully
+	// Finish writing any buffered data before closing the file.
 	if (ffm->io.active) {
 		os_atomic_set_bool(&ffm->io.shutdown_requested, true);
 
@@ -243,8 +217,6 @@ static void ffmpeg_mux_free(struct ffmpeg_mux *ffm)
 	if (ffm->audio) {
 		free(ffm->audio);
 	}
-
-	dstr_free(&ffm->params.printable_file);
 
 	av_packet_free(&ffm->packet);
 
@@ -299,32 +271,24 @@ static bool get_audio_params(struct audio_params *audio, int *argc, char ***argv
 static void ffmpeg_log_callback(void *param, int level, const char *format, va_list args)
 {
 #ifdef ENABLE_FFMPEG_MUX_DEBUG
-	char out_buffer[4096];
-	struct dstr out = {0};
-
-	vsnprintf(out_buffer, sizeof(out_buffer), format, args);
-	dstr_copy(&out, out_buffer);
-	if (global_stream_key && *global_stream_key) {
-		dstr_replace(&out, global_stream_key, "{stream_key}");
-	}
+	char message[4096];
+	vsnprintf(message, sizeof(message), format, args);
 
 	switch (level) {
 	case AV_LOG_INFO:
-		fprintf(stdout, "info: [ffmpeg_muxer] %s", out.array);
+		fprintf(stdout, "info: [ffmpeg_muxer] %s", message);
 		fflush(stdout);
 		break;
 
 	case AV_LOG_WARNING:
-		fprintf(stdout, "%swarning: [ffmpeg_muxer] %s%s", ANSI_COLOR_MAGENTA, out.array, ANSI_COLOR_RESET);
+		fprintf(stdout, "%swarning: [ffmpeg_muxer] %s%s", ANSI_COLOR_MAGENTA, message, ANSI_COLOR_RESET);
 		fflush(stdout);
 		break;
 
 	case AV_LOG_ERROR:
-		fprintf(stderr, "%serror: [ffmpeg_muxer] %s%s", ANSI_COLOR_RED, out.array, ANSI_COLOR_RESET);
+		fprintf(stderr, "%serror: [ffmpeg_muxer] %s%s", ANSI_COLOR_RED, message, ANSI_COLOR_RESET);
 		fflush(stderr);
 	}
-
-	dstr_free(&out);
 #else
 	UNUSED_PARAMETER(level);
 	UNUSED_PARAMETER(format);
@@ -400,19 +364,13 @@ static bool init_params(int *argc, char ***argv, struct main_params *params, str
 		}
 	}
 
-	*p_audio = audio;
-
-	dstr_copy(&params->printable_file, params->file);
-
-	get_opt_str(argc, argv, &global_stream_key, "stream key");
-	if (strcmp(global_stream_key, "") != 0) {
-		dstr_replace(&params->printable_file, global_stream_key, "{stream_key}");
+	if (!get_opt_str(argc, argv, &params->muxer_settings, "muxer settings")) {
+		free(audio);
+		return false;
 	}
 
+	*p_audio = audio;
 	av_log_set_callback(ffmpeg_log_callback);
-
-	get_opt_str(argc, argv, &params->muxer_settings, "muxer settings");
-
 	return true;
 }
 
@@ -776,8 +734,7 @@ static void *ffmpeg_mux_io_thread(void *data)
 			// Write the current chunk to the output file
 			if (fwrite(chunk, chunk_used, 1, ffm->io.output_file) != 1) {
 				os_atomic_set_bool(&ffm->io.output_error, true);
-				fprintf(stderr, "Error writing to '%s', %s\n", ffm->params.printable_file.array,
-					strerror(errno));
+				fprintf(stderr, "Error writing to '%s', %s\n", ffm->params.file, strerror(errno));
 				goto error;
 			}
 
@@ -866,53 +823,40 @@ static int ffmpeg_mux_write_av_buffer(void *opaque, uint8_t *buf, int buf_size)
 
 static inline int open_output_file(struct ffmpeg_mux *ffm)
 {
-	const AVOutputFormat *format = ffm->output->oformat;
+	AVDictionary *dict = NULL;
 	int ret;
-
-	if ((format->flags & AVFMT_NOFILE) == 0) {
-		if (!ffmpeg_mux_is_network(ffm)) {
-			// If not outputting to a network, write to a deque
-			// instead of relying on ffmpeg disk output. This hopefully
-			// works around too small buffers somewhere causing output
-			// stalls when recording.
-
-			// We're in charge of managing the actual file now
-			ffm->io.output_file = os_fopen(ffm->params.file, "wb");
-			if (!ffm->io.output_file) {
-				fprintf(stderr, "Couldn't open '%s', %s\n", ffm->params.printable_file.array,
-					strerror(errno));
-				return FFM_ERROR;
-			}
-
-			// Start at 1MB, this can grow up to 256 MB depending
-			// how fast data is going in and out (limited in
-			// ffmpeg_mux_write_av_buffer)
-			deque_reserve(&ffm->io.data, 1048576);
-
-			pthread_mutex_init(&ffm->io.data_mutex, NULL);
-
-			os_event_init(&ffm->io.buffer_space_available_event, OS_EVENT_TYPE_AUTO);
-			os_event_init(&ffm->io.new_data_available_event, OS_EVENT_TYPE_AUTO);
-
-			pthread_create(&ffm->io.io_thread, NULL, ffmpeg_mux_io_thread, ffm);
-
-			unsigned char *avio_ctx_buffer = av_malloc(AVIO_BUFFER_SIZE);
-
-			ffm->output->pb = avio_alloc_context(avio_ctx_buffer, AVIO_BUFFER_SIZE, 1, ffm, NULL,
-							     ffmpeg_mux_write_av_buffer, ffmpeg_mux_seek_av_buffer);
-
-			ffm->io.active = true;
-		} else {
-			ret = avio_open(&ffm->output->pb, ffm->params.file, AVIO_FLAG_WRITE);
-			if (ret < 0) {
-				fprintf(stderr, "Couldn't open '%s', %s\n", ffm->params.printable_file.array,
-					av_err2str(ret));
-				return FFM_ERROR;
-			}
-		}
+	ffm->io.output_file = os_fopen(ffm->params.file, "wb");
+	if (!ffm->io.output_file) {
+		fprintf(stderr, "Couldn't open '%s', %s\n", ffm->params.file, strerror(errno));
+		return FFM_ERROR;
 	}
 
-	AVDictionary *dict = NULL;
+	unsigned char *buffer = av_malloc(AVIO_BUFFER_SIZE);
+	if (!buffer)
+		goto close_file;
+	ffm->output->pb = avio_alloc_context(buffer, AVIO_BUFFER_SIZE, 1, ffm, NULL, ffmpeg_mux_write_av_buffer,
+					     ffmpeg_mux_seek_av_buffer);
+	if (!ffm->output->pb) {
+		av_free(buffer);
+		goto close_file;
+	}
+	ffm->output->flags |= AVFMT_FLAG_CUSTOM_IO;
+
+	// Buffer file writes off the packet thread so slow disks can catch up.
+	if (pthread_mutex_init(&ffm->io.data_mutex, NULL) != 0)
+		goto close_file;
+	deque_reserve(&ffm->io.data, 1048576);
+	if (os_event_init(&ffm->io.buffer_space_available_event, OS_EVENT_TYPE_AUTO) != 0 ||
+	    os_event_init(&ffm->io.new_data_available_event, OS_EVENT_TYPE_AUTO) != 0 ||
+	    pthread_create(&ffm->io.io_thread, NULL, ffmpeg_mux_io_thread, ffm) != 0) {
+		os_event_destroy(ffm->io.new_data_available_event);
+		os_event_destroy(ffm->io.buffer_space_available_event);
+		pthread_mutex_destroy(&ffm->io.data_mutex);
+		deque_free(&ffm->io.data);
+		goto close_file;
+	}
+	ffm->io.active = true;
+
 	if ((ret = av_dict_parse_string(&dict, ffm->params.muxer_settings, "=", " ", 0))) {
 		fprintf(stderr, "Failed to parse muxer settings: %s\n%s\n", av_err2str(ret),
 			ffm->params.muxer_settings);
@@ -932,7 +876,7 @@ static inline int open_output_file(struct ffmpeg_mux *ffm)
 
 	ret = avformat_write_header(ffm->output, &dict);
 	if (ret < 0) {
-		fprintf(stderr, "Error opening '%s': %s", ffm->params.printable_file.array, av_err2str(ret));
+		fprintf(stderr, "Error opening '%s': %s\n", ffm->params.file, av_err2str(ret));
 
 		av_dict_free(&dict);
 
@@ -942,29 +886,19 @@ static inline int open_output_file(struct ffmpeg_mux *ffm)
 	av_dict_free(&dict);
 
 	return FFM_SUCCESS;
+
+close_file:
+	fprintf(stderr, "Couldn't initialize buffered output for '%s'\n", ffm->params.file);
+	fclose(ffm->io.output_file);
+	return FFM_ERROR;
 }
 
 static int ffmpeg_mux_init_context(struct ffmpeg_mux *ffm)
 {
-	const AVOutputFormat *output_format;
-	int ret;
-	bool is_http = false;
-	is_http = (strncmp(ffm->params.file, HTTP_PROTO, sizeof(HTTP_PROTO) - 1) == 0);
-
-	bool is_network = ffmpeg_mux_is_network(ffm);
-
-	if (is_network) {
-		avformat_network_init();
-	}
-
-	if (is_network && !is_http)
-		output_format = av_guess_format("mpegts", NULL, "video/M2PT");
-	else
-		output_format = av_guess_format(NULL, ffm->params.file, NULL);
-
-	if (output_format == NULL) {
-		fprintf(stderr, "Couldn't find an appropriate muxer for '%s'\n", ffm->params.printable_file.array);
-		return FFM_ERROR;
+	const AVOutputFormat *output_format = av_guess_format(NULL, ffm->params.file, NULL);
+	if (!output_format || (output_format->flags & AVFMT_NOFILE)) {
+		fprintf(stderr, "Couldn't find a file muxer for '%s'\n", ffm->params.file);
+		return FFM_UNSUPPORTED;
 	}
 
 #ifdef ENABLE_FFMPEG_MUX_DEBUG
@@ -973,7 +907,7 @@ static int ffmpeg_mux_init_context(struct ffmpeg_mux *ffm)
 	       output_format->long_name ? output_format->long_name : "unknown");
 #endif
 
-	ret = avformat_alloc_output_context2(&ffm->output, output_format, NULL, ffm->params.file);
+	int ret = avformat_alloc_output_context2(&ffm->output, output_format, NULL, ffm->params.file);
 	if (ret < 0) {
 		fprintf(stderr, "Couldn't initialize output context: %s\n", av_err2str(ret));
 		return FFM_ERROR;
@@ -1123,12 +1057,11 @@ static inline bool read_change_file(struct ffmpeg_mux *ffm, uint32_t size, struc
 	ffmpeg_mux_free(ffm);
 
 	ret = ffmpeg_mux_init(ffm, argc, argv);
+	argv[1] = argv1_backup;
 	if (ret != FFM_SUCCESS) {
 		fprintf(stderr, "Couldn't initialize muxer\n");
 		return false;
 	}
-
-	argv[1] = argv1_backup;
 
 	return true;
 }

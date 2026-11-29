@@ -27,7 +27,6 @@ target_sources(
     $<$<PLATFORM_ID:Linux,FreeBSD,OpenBSD>:gl-egl-common.c>
     $<$<PLATFORM_ID:Linux,FreeBSD,OpenBSD>:gl-nix.c>
     $<$<PLATFORM_ID:Linux,FreeBSD,OpenBSD>:gl-x11-egl.c>
-    $<$<PLATFORM_ID:Windows>:gl-windows.c>
     gl-helpers.c
     gl-helpers.h
     gl-indexbuffer.c
@@ -61,11 +60,6 @@ target_link_libraries(
     $<$<AND:$<PLATFORM_ID:Linux,FreeBSD,OpenBSD>,$<BOOL:${ENABLE_WAYLAND}>>:OpenGL::EGL>
     $<$<AND:$<PLATFORM_ID:Linux,FreeBSD,OpenBSD>,$<BOOL:${ENABLE_WAYLAND}>>:Wayland::Egl>
 )
-
-if(OS_WINDOWS)
-  configure_file(cmake/windows/obs-module.rc.in libobs-opengl.rc)
-  target_sources(libobs-opengl PRIVATE libobs-opengl.rc)
-endif()
 
 target_enable_feature(libobs "OpenGL renderer")
 

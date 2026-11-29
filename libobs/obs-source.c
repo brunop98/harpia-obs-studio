@@ -83,10 +83,6 @@ static const char *source_signals[] = {
 	"void show(ptr source)",
 	"void hide(ptr source)",
 	"void mute(ptr source, bool muted)",
-	"void push_to_mute_changed(ptr source, bool enabled)",
-	"void push_to_mute_delay(ptr source, int delay)",
-	"void push_to_talk_changed(ptr source, bool enabled)",
-	"void push_to_talk_delay(ptr source, int delay)",
 	"void enable(ptr source, bool enabled)",
 	"void rename(ptr source, string new_name, string prev_name)",
 	"void volume(ptr source, in out float volume)",
@@ -101,9 +97,6 @@ static const char *source_signals[] = {
 	"void filter_add(ptr source, ptr filter)",
 	"void filter_remove(ptr source, ptr filter)",
 	"void reorder_filters(ptr source)",
-	"void transition_start(ptr source)",
-	"void transition_video_stop(ptr source)",
-	"void transition_stop(ptr source)",
 	"void media_play(ptr source)",
 	"void media_pause(ptr source)",
 	"void media_restart(ptr source)",
@@ -115,10 +108,10 @@ static const char *source_signals[] = {
 	NULL,
 };
 
-bool obs_source_init_context(struct obs_source *source, obs_data_t *settings, const char *name, const char *uuid,
-			     obs_data_t *hotkey_data, bool private)
+static bool obs_source_init_context(struct obs_source *source, obs_data_t *settings, const char *name,
+				    const char *uuid, bool private)
 {
-	if (!obs_context_data_init(&source->context, OBS_OBJ_TYPE_SOURCE, settings, name, uuid, hotkey_data, private))
+	if (!obs_context_data_init(&source->context, OBS_OBJ_TYPE_SOURCE, settings, name, uuid, private))
 		return false;
 
 	return signal_handler_add_array(source->context.signals, source_signals);
@@ -249,11 +242,6 @@ static bool obs_source_init(struct obs_source *source)
 	if (source->info.audio_mix)
 		allocate_audio_mix_buffer(source);
 
-	if (source->info.type == OBS_SOURCE_TYPE_TRANSITION) {
-		if (!obs_transition_init(source))
-			return false;
-	}
-
 	obs_context_init_control(&source->context, source, (obs_destroy_cb)obs_source_destroy);
 
 	source->deinterlace_top_first = true;
@@ -286,86 +274,6 @@ static void obs_source_init_finalize(struct obs_source *source, obs_canvas_t *ca
 		}
 	}
 	obs_context_data_insert_uuid(&source->context, &obs->data.sources_mutex, &obs->data.sources);
-}
-
-static bool obs_source_hotkey_mute(void *data, obs_hotkey_pair_id id, obs_hotkey_t *key, bool pressed)
-{
-	UNUSED_PARAMETER(id);
-	UNUSED_PARAMETER(key);
-
-	struct obs_source *source = data;
-
-	if (!pressed || obs_source_muted(source))
-		return false;
-
-	obs_source_set_muted(source, true);
-	return true;
-}
-
-static bool obs_source_hotkey_unmute(void *data, obs_hotkey_pair_id id, obs_hotkey_t *key, bool pressed)
-{
-	UNUSED_PARAMETER(id);
-	UNUSED_PARAMETER(key);
-
-	struct obs_source *source = data;
-
-	if (!pressed || !obs_source_muted(source))
-		return false;
-
-	obs_source_set_muted(source, false);
-	return true;
-}
-
-static void obs_source_hotkey_push_to_mute(void *data, obs_hotkey_id id, obs_hotkey_t *key, bool pressed)
-{
-	struct audio_action action = {.timestamp = os_gettime_ns(), .type = AUDIO_ACTION_PTM, .set = pressed};
-
-	UNUSED_PARAMETER(id);
-	UNUSED_PARAMETER(key);
-
-	struct obs_source *source = data;
-
-	pthread_mutex_lock(&source->audio_actions_mutex);
-	da_push_back(source->audio_actions, &action);
-	pthread_mutex_unlock(&source->audio_actions_mutex);
-
-	source->user_push_to_mute_pressed = pressed;
-}
-
-static void obs_source_hotkey_push_to_talk(void *data, obs_hotkey_id id, obs_hotkey_t *key, bool pressed)
-{
-	struct audio_action action = {.timestamp = os_gettime_ns(), .type = AUDIO_ACTION_PTT, .set = pressed};
-
-	UNUSED_PARAMETER(id);
-	UNUSED_PARAMETER(key);
-
-	struct obs_source *source = data;
-
-	pthread_mutex_lock(&source->audio_actions_mutex);
-	da_push_back(source->audio_actions, &action);
-	pthread_mutex_unlock(&source->audio_actions_mutex);
-
-	source->user_push_to_talk_pressed = pressed;
-}
-
-static void obs_source_init_audio_hotkeys(struct obs_source *source)
-{
-	if (!(source->info.output_flags & OBS_SOURCE_AUDIO) || source->info.type != OBS_SOURCE_TYPE_INPUT) {
-		source->mute_unmute_key = OBS_INVALID_HOTKEY_ID;
-		source->push_to_talk_key = OBS_INVALID_HOTKEY_ID;
-		return;
-	}
-
-	source->mute_unmute_key = obs_hotkey_pair_register_source(source, "libobs.mute", obs->hotkeys.mute,
-								  "libobs.unmute", obs->hotkeys.unmute,
-								  obs_source_hotkey_mute, obs_source_hotkey_unmute,
-								  source, source);
-
-	source->push_to_mute_key = obs_hotkey_register_source(source, "libobs.push-to-mute", obs->hotkeys.push_to_mute,
-							      obs_source_hotkey_push_to_mute, source);
-
-	source->push_to_talk_key = obs_hotkey_register_source(source, "libobs.push-to-talk", obs->hotkeys.push_to_talk,
-							      obs_source_hotkey_push_to_talk, source);
 }
 
 void obs_source_audio_output_capture_device_activated(void *vptr, calldata_t *cd)
@@ -434,7 +342,7 @@ void obs_source_audio_output_capture_device_changed(obs_source_t *src, const cha
 }
 
 static obs_source_t *obs_source_create_internal(const char *id, const char *name, const char *uuid,
-						obs_data_t *settings, obs_data_t *hotkey_data, bool private,
+						obs_data_t *settings, bool private,
 						uint32_t last_obs_ver, obs_canvas_t *canvas)
 {
 	struct obs_source *source = bzalloc(sizeof(struct obs_source));
@@ -457,12 +365,9 @@ static obs_source_t *obs_source_create_internal(const char *id, const char *name
 			private = true;
 	}
 
-	source->mute_unmute_key = OBS_INVALID_HOTKEY_PAIR_ID;
-	source->push_to_mute_key = OBS_INVALID_HOTKEY_ID;
-	source->push_to_talk_key = OBS_INVALID_HOTKEY_ID;
 	source->last_obs_ver = last_obs_ver;
 
-	if (!obs_source_init_context(source, settings, name, uuid, hotkey_data, private))
+	if (!obs_source_init_context(source, settings, name, uuid, private))
 		goto fail;
 
 	if (info) {
@@ -482,9 +387,6 @@ static obs_source_t *obs_source_create_internal(const char *id, const char *name
 		blog(LOG_WARNING, "Attempted to add Scene without specifying a canvas! Using default canvas instead.");
 		canvas = obs->data.main_canvas;
 	}
-
-	if (!private)
-		obs_source_init_audio_hotkeys(source);
 
 	/* allow the source to be created even if creation fails so that the
 	 * user's data doesn't become lost */
@@ -517,27 +419,26 @@ fail:
 	return NULL;
 }
 
-obs_source_t *obs_source_create(const char *id, const char *name, obs_data_t *settings, obs_data_t *hotkey_data)
+obs_source_t *obs_source_create(const char *id, const char *name, obs_data_t *settings, obs_data_t *reserved)
 {
-	return obs_source_create_internal(id, name, NULL, settings, hotkey_data, false, LIBOBS_API_VER, NULL);
+	UNUSED_PARAMETER(reserved);
+	return obs_source_create_internal(id, name, NULL, settings, false, LIBOBS_API_VER, NULL);
 }
 
 obs_source_t *obs_source_create_private(const char *id, const char *name, obs_data_t *settings)
 {
-	return obs_source_create_internal(id, name, NULL, settings, NULL, true, LIBOBS_API_VER, NULL);
+	return obs_source_create_internal(id, name, NULL, settings, true, LIBOBS_API_VER, NULL);
 }
 
-obs_source_t *obs_source_create_canvas(obs_canvas_t *canvas, const char *id, const char *name, obs_data_t *settings,
-				       obs_data_t *hotkey_data)
+obs_source_t *obs_source_create_canvas(obs_canvas_t *canvas, const char *id, const char *name, obs_data_t *settings)
 {
-	return obs_source_create_internal(id, name, NULL, settings, hotkey_data, false, LIBOBS_API_VER, canvas);
+	return obs_source_create_internal(id, name, NULL, settings, false, LIBOBS_API_VER, canvas);
 }
 
 obs_source_t *obs_source_create_set_last_ver(obs_canvas_t *canvas, const char *id, const char *name, const char *uuid,
-					     obs_data_t *settings, obs_data_t *hotkey_data, uint32_t last_obs_ver,
-					     bool is_private)
+					     obs_data_t *settings, uint32_t last_obs_ver, bool is_private)
 {
-	return obs_source_create_internal(id, name, uuid, settings, hotkey_data, is_private, last_obs_ver, canvas);
+	return obs_source_create_internal(id, name, uuid, settings, is_private, last_obs_ver, canvas);
 }
 
 static char *get_new_filter_name(obs_source_t *dst, const char *name)
@@ -729,9 +630,6 @@ void obs_source_destroy(struct obs_source *source)
 	da_free(source->caption_cb_list);
 	pthread_mutex_unlock(&source->caption_cb_mutex);
 
-	if (source->info.type == OBS_SOURCE_TYPE_TRANSITION)
-		obs_transition_clear(source);
-
 	pthread_mutex_lock(&obs->data.audio_sources_mutex);
 	if (source->prev_next_audio_source) {
 		*source->prev_next_audio_source = source->next_audio_source;
@@ -781,9 +679,6 @@ static void obs_source_destroy_defer(struct obs_source *source)
 
 	audio_monitor_destroy(source->monitor);
 
-	obs_hotkey_unregister(source->push_to_talk_key);
-	obs_hotkey_unregister(source->push_to_mute_key);
-	obs_hotkey_pair_unregister(source->mute_unmute_key);
 
 	for (i = 0; i < source->async_cache.num; i++)
 		obs_source_frame_decref(source->async_cache.array[i].frame);
@@ -812,9 +707,6 @@ static void obs_source_destroy_defer(struct obs_source *source)
 	bfree(source->audio_mix_buf[0]);
 
 	obs_source_frame_destroy(source->async_preload_frame);
-
-	if (source->info.type == OBS_SOURCE_TYPE_TRANSITION)
-		obs_transition_free(source);
 
 	da_free(source->audio_actions);
 	da_free(source->audio_cb_list);
@@ -1370,9 +1262,6 @@ void obs_source_video_tick(obs_source_t *source, float seconds)
 	if (!obs_source_valid(source, "obs_source_video_tick"))
 		return;
 
-	if (source->info.type == OBS_SOURCE_TYPE_TRANSITION)
-		obs_transition_tick(source, seconds);
-
 	if ((source->info.output_flags & OBS_SOURCE_ASYNC) != 0)
 		async_tick(source);
 
@@ -1547,21 +1436,6 @@ static inline void source_output_audio_push_back(obs_source_t *source, const str
 	source->last_audio_input_buf_size = 0;
 }
 
-static inline bool source_muted(obs_source_t *source, uint64_t os_time)
-{
-	if (source->push_to_mute_enabled && source->user_push_to_mute_pressed)
-		source->push_to_mute_stop_time = os_time + source->push_to_mute_delay * 1000000;
-
-	if (source->push_to_talk_enabled && source->user_push_to_talk_pressed)
-		source->push_to_talk_stop_time = os_time + source->push_to_talk_delay * 1000000;
-
-	bool push_to_mute_active = source->user_push_to_mute_pressed || os_time < source->push_to_mute_stop_time;
-	bool push_to_talk_active = source->user_push_to_talk_pressed || os_time < source->push_to_talk_stop_time;
-
-	return !source->enabled || source->user_muted || (source->push_to_mute_enabled && push_to_mute_active) ||
-	       (source->push_to_talk_enabled && !push_to_talk_active);
-}
-
 static void source_output_audio_data(obs_source_t *source, const struct audio_data *data)
 {
 	size_t sample_rate = audio_output_get_sample_rate(obs->audio.audio);
@@ -1649,7 +1523,7 @@ static void source_output_audio_data(obs_source_t *source, const struct audio_da
 
 	pthread_mutex_unlock(&source->audio_buf_mutex);
 
-	source_signal_audio_data(source, data, source_muted(source, os_time));
+	source_signal_audio_data(source, data, !source->enabled || source->user_muted);
 }
 
 enum convert_type {
@@ -2686,10 +2560,7 @@ static uint32_t get_base_width(const obs_source_t *source)
 	bool is_filter = !!source->filter_parent;
 	bool func_valid = source->context.data && source->info.get_width;
 
-	if (source->info.type == OBS_SOURCE_TYPE_TRANSITION) {
-		return source->enabled ? source->transition_actual_cx : 0;
-
-	} else if (func_valid && (!is_filter || source->enabled)) {
+	if (func_valid && (!is_filter || source->enabled)) {
 		return source->info.get_width(source->context.data);
 
 	} else if (is_filter) {
@@ -2704,10 +2575,7 @@ static uint32_t get_base_height(const obs_source_t *source)
 	bool is_filter = !!source->filter_parent;
 	bool func_valid = source->context.data && source->info.get_height;
 
-	if (source->info.type == OBS_SOURCE_TYPE_TRANSITION) {
-		return source->enabled ? source->transition_actual_cy : 0;
-
-	} else if (func_valid && (!is_filter || source->enabled)) {
+	if (func_valid && (!is_filter || source->enabled)) {
 		return source->info.get_height(source->context.data);
 
 	} else if (is_filter) {
@@ -2886,8 +2754,6 @@ static const char *get_type_format(enum obs_source_type type)
 		return "Input: %s";
 	case OBS_SOURCE_TYPE_FILTER:
 		return "Filter: %s";
-	case OBS_SOURCE_TYPE_TRANSITION:
-		return "Transition: %s";
 	case OBS_SOURCE_TYPE_SCENE:
 		return "Scene: %s";
 	default:
@@ -4565,10 +4431,7 @@ struct source_enum_data {
 static void enum_source_active_tree_callback(obs_source_t *parent, obs_source_t *child, void *param)
 {
 	struct source_enum_data *data = param;
-	bool is_transition = child->info.type == OBS_SOURCE_TYPE_TRANSITION;
 
-	if (is_transition)
-		obs_transition_enum_sources(child, enum_source_active_tree_callback, param);
 	if (child->info.enum_active_sources) {
 		if (child->context.data) {
 			child->info.enum_active_sources(child->context.data, enum_source_active_tree_callback, data);
@@ -4580,22 +4443,17 @@ static void enum_source_active_tree_callback(obs_source_t *parent, obs_source_t 
 
 void obs_source_enum_active_sources(obs_source_t *source, obs_source_enum_proc_t enum_callback, void *param)
 {
-	bool is_transition;
 	if (!data_valid(source, "obs_source_enum_active_sources"))
 		return;
 
-	is_transition = source->info.type == OBS_SOURCE_TYPE_TRANSITION;
-	if (!is_transition && !source->info.enum_active_sources)
+	if (!source->info.enum_active_sources)
 		return;
 
 	source = obs_source_get_ref(source);
 	if (!data_valid(source, "obs_source_enum_active_sources"))
 		return;
 
-	if (is_transition)
-		obs_transition_enum_sources(source, enum_callback, param);
-	if (source->info.enum_active_sources)
-		source->info.enum_active_sources(source->context.data, enum_callback, param);
+	source->info.enum_active_sources(source->context.data, enum_callback, param);
 
 	obs_source_release(source);
 }
@@ -4603,23 +4461,18 @@ void obs_source_enum_active_sources(obs_source_t *source, obs_source_enum_proc_t
 void obs_source_enum_active_tree(obs_source_t *source, obs_source_enum_proc_t enum_callback, void *param)
 {
 	struct source_enum_data data = {enum_callback, param};
-	bool is_transition;
 
 	if (!data_valid(source, "obs_source_enum_active_tree"))
 		return;
 
-	is_transition = source->info.type == OBS_SOURCE_TYPE_TRANSITION;
-	if (!is_transition && !source->info.enum_active_sources)
+	if (!source->info.enum_active_sources)
 		return;
 
 	source = obs_source_get_ref(source);
 	if (!data_valid(source, "obs_source_enum_active_tree"))
 		return;
 
-	if (source->info.type == OBS_SOURCE_TYPE_TRANSITION)
-		obs_transition_enum_sources(source, enum_source_active_tree_callback, &data);
-	if (source->info.enum_active_sources)
-		source->info.enum_active_sources(source->context.data, enum_source_active_tree_callback, &data);
+	source->info.enum_active_sources(source->context.data, enum_source_active_tree_callback, &data);
 
 	obs_source_release(source);
 }
@@ -4627,10 +4480,7 @@ void obs_source_enum_active_tree(obs_source_t *source, obs_source_enum_proc_t en
 static void enum_source_full_tree_callback(obs_source_t *parent, obs_source_t *child, void *param)
 {
 	struct source_enum_data *data = param;
-	bool is_transition = child->info.type == OBS_SOURCE_TYPE_TRANSITION;
 
-	if (is_transition)
-		obs_transition_enum_sources(child, enum_source_full_tree_callback, param);
 	if (child->info.enum_all_sources) {
 		if (child->context.data) {
 			child->info.enum_all_sources(child->context.data, enum_source_full_tree_callback, data);
@@ -4647,21 +4497,16 @@ static void enum_source_full_tree_callback(obs_source_t *parent, obs_source_t *c
 void obs_source_enum_full_tree(obs_source_t *source, obs_source_enum_proc_t enum_callback, void *param)
 {
 	struct source_enum_data data = {enum_callback, param};
-	bool is_transition;
 
 	if (!data_valid(source, "obs_source_enum_full_tree"))
 		return;
 
-	is_transition = source->info.type == OBS_SOURCE_TYPE_TRANSITION;
-	if (!is_transition && !source->info.enum_active_sources)
+	if (!source->info.enum_active_sources)
 		return;
 
 	source = obs_source_get_ref(source);
 	if (!data_valid(source, "obs_source_enum_full_tree"))
 		return;
-
-	if (source->info.type == OBS_SOURCE_TYPE_TRANSITION)
-		obs_transition_enum_sources(source, enum_source_full_tree_callback, &data);
 
 	if (source->info.enum_all_sources) {
 		source->info.enum_all_sources(source->context.data, enum_source_full_tree_callback, &data);
@@ -5042,162 +4887,14 @@ void obs_source_set_muted(obs_source_t *source, bool muted)
 	pthread_mutex_unlock(&source->audio_actions_mutex);
 }
 
-static void source_signal_push_to_changed(obs_source_t *source, const char *signal, bool enabled)
-{
-	struct calldata data;
-	uint8_t stack[128];
-
-	calldata_init_fixed(&data, stack, sizeof(stack));
-	calldata_set_ptr(&data, "source", source);
-	calldata_set_bool(&data, "enabled", enabled);
-
-	signal_handler_signal(source->context.signals, signal, &data);
-}
-
-static void source_signal_push_to_delay(obs_source_t *source, const char *signal, uint64_t delay)
-{
-	struct calldata data;
-	uint8_t stack[128];
-
-	calldata_init_fixed(&data, stack, sizeof(stack));
-	calldata_set_ptr(&data, "source", source);
-	calldata_set_int(&data, "delay", delay);
-
-	signal_handler_signal(source->context.signals, signal, &data);
-}
-
-bool obs_source_push_to_mute_enabled(obs_source_t *source)
-{
-	bool enabled;
-	if (!obs_source_valid(source, "obs_source_push_to_mute_enabled"))
-		return false;
-
-	pthread_mutex_lock(&source->audio_mutex);
-	enabled = source->push_to_mute_enabled;
-	pthread_mutex_unlock(&source->audio_mutex);
-
-	return enabled;
-}
-
-void obs_source_enable_push_to_mute(obs_source_t *source, bool enabled)
-{
-	if (!obs_source_valid(source, "obs_source_enable_push_to_mute"))
-		return;
-
-	pthread_mutex_lock(&source->audio_mutex);
-	bool changed = source->push_to_mute_enabled != enabled;
-	if (obs_source_get_output_flags(source) & OBS_SOURCE_AUDIO && changed)
-		blog(LOG_INFO, "source '%s' %s push-to-mute", obs_source_get_name(source),
-		     enabled ? "enabled" : "disabled");
-
-	source->push_to_mute_enabled = enabled;
-
-	if (changed)
-		source_signal_push_to_changed(source, "push_to_mute_changed", enabled);
-	pthread_mutex_unlock(&source->audio_mutex);
-}
-
-uint64_t obs_source_get_push_to_mute_delay(obs_source_t *source)
-{
-	uint64_t delay;
-	if (!obs_source_valid(source, "obs_source_get_push_to_mute_delay"))
-		return 0;
-
-	pthread_mutex_lock(&source->audio_mutex);
-	delay = source->push_to_mute_delay;
-	pthread_mutex_unlock(&source->audio_mutex);
-
-	return delay;
-}
-
-void obs_source_set_push_to_mute_delay(obs_source_t *source, uint64_t delay)
-{
-	if (!obs_source_valid(source, "obs_source_set_push_to_mute_delay"))
-		return;
-
-	pthread_mutex_lock(&source->audio_mutex);
-	source->push_to_mute_delay = delay;
-
-	source_signal_push_to_delay(source, "push_to_mute_delay", delay);
-	pthread_mutex_unlock(&source->audio_mutex);
-}
-
-bool obs_source_push_to_talk_enabled(obs_source_t *source)
-{
-	bool enabled;
-	if (!obs_source_valid(source, "obs_source_push_to_talk_enabled"))
-		return false;
-
-	pthread_mutex_lock(&source->audio_mutex);
-	enabled = source->push_to_talk_enabled;
-	pthread_mutex_unlock(&source->audio_mutex);
-
-	return enabled;
-}
-
-void obs_source_enable_push_to_talk(obs_source_t *source, bool enabled)
-{
-	if (!obs_source_valid(source, "obs_source_enable_push_to_talk"))
-		return;
-
-	pthread_mutex_lock(&source->audio_mutex);
-	bool changed = source->push_to_talk_enabled != enabled;
-	if (obs_source_get_output_flags(source) & OBS_SOURCE_AUDIO && changed)
-		blog(LOG_INFO, "source '%s' %s push-to-talk", obs_source_get_name(source),
-		     enabled ? "enabled" : "disabled");
-
-	source->push_to_talk_enabled = enabled;
-
-	if (changed)
-		source_signal_push_to_changed(source, "push_to_talk_changed", enabled);
-	pthread_mutex_unlock(&source->audio_mutex);
-}
-
-uint64_t obs_source_get_push_to_talk_delay(obs_source_t *source)
-{
-	uint64_t delay;
-	if (!obs_source_valid(source, "obs_source_get_push_to_talk_delay"))
-		return 0;
-
-	pthread_mutex_lock(&source->audio_mutex);
-	delay = source->push_to_talk_delay;
-	pthread_mutex_unlock(&source->audio_mutex);
-
-	return delay;
-}
-
-void obs_source_set_push_to_talk_delay(obs_source_t *source, uint64_t delay)
-{
-	if (!obs_source_valid(source, "obs_source_set_push_to_talk_delay"))
-		return;
-
-	pthread_mutex_lock(&source->audio_mutex);
-	source->push_to_talk_delay = delay;
-
-	source_signal_push_to_delay(source, "push_to_talk_delay", delay);
-	pthread_mutex_unlock(&source->audio_mutex);
-}
-
 void *obs_source_get_type_data(obs_source_t *source)
 {
 	return obs_source_valid(source, "obs_source_get_type_data") ? source->info.type_data : NULL;
 }
 
-static float get_source_volume(obs_source_t *source, uint64_t os_time)
+static float get_source_volume(const obs_source_t *source)
 {
-	if (source->push_to_mute_enabled && source->push_to_mute_pressed)
-		source->push_to_mute_stop_time = os_time + source->push_to_mute_delay * 1000000;
-
-	if (source->push_to_talk_enabled && source->push_to_talk_pressed)
-		source->push_to_talk_stop_time = os_time + source->push_to_talk_delay * 1000000;
-
-	bool push_to_mute_active = source->push_to_mute_pressed || os_time < source->push_to_mute_stop_time;
-	bool push_to_talk_active = source->push_to_talk_pressed || os_time < source->push_to_talk_stop_time;
-
-	bool muted = !source->enabled || source->muted || (source->push_to_mute_enabled && push_to_mute_active) ||
-		     (source->push_to_talk_enabled && !push_to_talk_active);
-
-	if (muted || close_float(source->volume, 0.0f, 0.0001f))
+	if (!source->enabled || source->muted || close_float(source->volume, 0.0f, 0.0001f))
 		return 0.0f;
 	if (close_float(source->volume, 1.0f, 0.0001f))
 		return 1.0f;
@@ -5235,19 +4932,13 @@ static inline void apply_audio_action(obs_source_t *source, const struct audio_a
 	case AUDIO_ACTION_MUTE:
 		source->muted = action->set;
 		break;
-	case AUDIO_ACTION_PTT:
-		source->push_to_talk_pressed = action->set;
-		break;
-	case AUDIO_ACTION_PTM:
-		source->push_to_mute_pressed = action->set;
-		break;
 	}
 }
 
 static void apply_audio_actions(obs_source_t *source, size_t channels, size_t sample_rate)
 {
 	float vol_data[AUDIO_OUTPUT_FRAMES];
-	float cur_vol = get_source_volume(source, source->audio_ts);
+	float cur_vol = get_source_volume(source);
 	size_t frame_num = 0;
 
 	pthread_mutex_lock(&source->audio_actions_mutex);
@@ -5274,7 +4965,7 @@ static void apply_audio_actions(obs_source_t *source, size_t channels, size_t sa
 				vol_data[frame_num] = cur_vol;
 		}
 
-		cur_vol = get_source_volume(source, timestamp);
+		cur_vol = get_source_volume(source);
 	}
 
 	for (; frame_num < AUDIO_OUTPUT_FRAMES; frame_num++)
@@ -5311,7 +5002,7 @@ static void apply_audio_volume(obs_source_t *source, uint32_t mixers, size_t cha
 		}
 	}
 
-	vol = get_source_volume(source, source->audio_ts);
+	vol = get_source_volume(source);
 	if (vol == 1.0f)
 		return;
 

@@ -31,7 +31,6 @@ static void get_ungrouped_transform(obs_sceneitem_t *group, obs_sceneitem_t *ite
 				    float *rot);
 static inline bool crop_enabled(const struct obs_sceneitem_crop *crop);
 static inline bool item_texture_enabled(const struct obs_scene_item *item);
-static void init_hotkeys(obs_scene_t *scene, obs_sceneitem_t *item, const char *name);
 
 typedef DARRAY(struct obs_scene_item *) obs_scene_item_ptr_array_t;
 
@@ -240,11 +239,6 @@ static void scene_destroy(void *data)
 	bfree(scene);
 }
 
-static inline bool transition_active(obs_source_t *transition)
-{
-	return transition && (transition->transitioning_audio || transition->transitioning_video);
-}
-
 static void scene_enum_sources(void *data, obs_source_enum_proc_t enum_callback, void *param, bool active)
 {
 	struct obs_scene *scene = data;
@@ -258,20 +252,8 @@ static void scene_enum_sources(void *data, obs_source_enum_proc_t enum_callback,
 		next = item->next;
 
 		obs_sceneitem_addref(item);
-		if (active) {
-			if (item->visible && transition_active(item->show_transition))
-				enum_callback(scene->source, item->show_transition, param);
-			else if (!item->visible && transition_active(item->hide_transition))
-				enum_callback(scene->source, item->hide_transition, param);
-			if (os_atomic_load_long(&item->active_refs) > 0)
-				enum_callback(scene->source, item->source, param);
-		} else {
-			if (item->show_transition)
-				enum_callback(scene->source, item->show_transition, param);
-			if (item->hide_transition)
-				enum_callback(scene->source, item->hide_transition, param);
+		if (!active || os_atomic_load_long(&item->active_refs) > 0)
 			enum_callback(scene->source, item->source, param);
-		}
 
 		obs_sceneitem_release(item);
 
@@ -938,21 +920,9 @@ static inline void render_item(struct obs_scene_item *item)
 			gs_matrix_translate3f(-(float)(item->crop.left + item->bounds_crop.left),
 					      -(float)(item->crop.top + item->bounds_crop.top), 0.0f);
 
-			if (item->user_visible && transition_active(item->show_transition)) {
-				const int cx = obs_source_get_width(item->source);
-				const int cy = obs_source_get_height(item->source);
-				obs_transition_set_size(item->show_transition, cx, cy);
-				obs_source_video_render(item->show_transition);
-			} else if (!item->user_visible && transition_active(item->hide_transition)) {
-				const int cx = obs_source_get_width(item->source);
-				const int cy = obs_source_get_height(item->source);
-				obs_transition_set_size(item->hide_transition, cx, cy);
-				obs_source_video_render(item->hide_transition);
-			} else {
-				obs_source_set_texcoords_centered(item->source, true);
-				obs_source_video_render(item->source);
-				obs_source_set_texcoords_centered(item->source, false);
-			}
+			obs_source_set_texcoords_centered(source, true);
+			obs_source_video_render(source);
+			obs_source_set_texcoords_centered(source, false);
 
 			gs_texrender_end(item->item_render);
 		}
@@ -964,16 +934,6 @@ static inline void render_item(struct obs_scene_item *item)
 	gs_matrix_mul(&item->draw_transform);
 	if (item->item_render) {
 		render_item_texture(item, current_space, source_space);
-	} else if (item->user_visible && transition_active(item->show_transition)) {
-		const int cx = obs_source_get_width(item->source);
-		const int cy = obs_source_get_height(item->source);
-		obs_transition_set_size(item->show_transition, cx, cy);
-		obs_source_video_render(item->show_transition);
-	} else if (!item->user_visible && transition_active(item->hide_transition)) {
-		const int cx = obs_source_get_width(item->source);
-		const int cy = obs_source_get_height(item->source);
-		obs_transition_set_size(item->hide_transition, cx, cy);
-		obs_source_video_render(item->hide_transition);
 	} else {
 		const bool centered = are_texcoords_centered(&item->draw_transform);
 		obs_source_set_texcoords_centered(item->source, centered);
@@ -1076,7 +1036,7 @@ static void scene_video_render(void *data, gs_effect_t *effect)
 
 	item = scene->first_item;
 	while (item) {
-		if (item->user_visible || transition_active(item->hide_transition))
+		if (item->user_visible)
 			render_item(item);
 
 		item = item->next;
@@ -1253,18 +1213,6 @@ static void scene_load_item(struct obs_scene *scene, obs_data_t *item_data)
 			item->blend_type = OBS_BLEND_DARKEN;
 	}
 
-	obs_data_t *show_data = obs_data_get_obj(item_data, "show_transition");
-	if (show_data) {
-		obs_sceneitem_transition_load(item, show_data, true);
-		obs_data_release(show_data);
-	}
-
-	obs_data_t *hide_data = obs_data_get_obj(item_data, "hide_transition");
-	if (hide_data) {
-		obs_sceneitem_transition_load(item, hide_data, false);
-		obs_data_release(hide_data);
-	}
-
 	obs_source_release(source);
 
 	update_item_transform(item, false);
@@ -1417,14 +1365,6 @@ static void scene_save_item(obs_data_array_t *array, struct obs_scene_item *item
 		blend_type = "normal";
 
 	obs_data_set_string(item_data, "blend_type", blend_type);
-
-	obs_data_t *show_data = obs_sceneitem_transition_save(item, true);
-	obs_data_set_obj(item_data, "show_transition", show_data);
-	obs_data_release(show_data);
-
-	obs_data_t *hide_data = obs_sceneitem_transition_save(item, false);
-	obs_data_set_obj(item_data, "hide_transition", hide_data);
-	obs_data_release(hide_data);
 
 	obs_data_set_obj(item_data, "private_settings", item->private_settings);
 
@@ -1623,15 +1563,9 @@ static bool scene_audio_render(void *data, uint64_t *ts_out, struct obs_source_a
 
 	item = scene->first_item;
 	while (item) {
-		struct obs_source *source;
-		if (item->visible && transition_active(item->show_transition))
-			source = item->show_transition;
-		else if (!item->visible && transition_active(item->hide_transition))
-			source = item->hide_transition;
-		else
-			source = item->source;
+		struct obs_source *source = item->source;
 
-		if (!obs_source_audio_pending(source) && (item->visible || transition_active(item->hide_transition))) {
+		if (!obs_source_audio_pending(source) && item->visible) {
 			uint64_t source_ts = obs_source_get_audio_timestamp(source);
 
 			if (source_ts && (!timestamp || source_ts < timestamp))
@@ -1660,14 +1594,7 @@ static bool scene_audio_render(void *data, uint64_t *ts_out, struct obs_source_a
 		size_t pos;
 		size_t count;
 		bool apply_buf;
-		struct obs_source *source;
-
-		if (item->visible && transition_active(item->show_transition))
-			source = item->show_transition;
-		else if (!item->visible && transition_active(item->hide_transition))
-			source = item->hide_transition;
-		else
-			source = item->source;
+		struct obs_source *source = item->source;
 
 		apply_buf = apply_scene_item_volume(item, buf, timestamp, sample_rate);
 
@@ -1691,7 +1618,7 @@ static bool scene_audio_render(void *data, uint64_t *ts_out, struct obs_source_a
 
 		count = AUDIO_OUTPUT_FRAMES - pos;
 
-		if (!apply_buf && !item->visible && !transition_active(item->hide_transition)) {
+		if (!apply_buf && !item->visible) {
 			item = item->next;
 			continue;
 		}
@@ -1781,7 +1708,7 @@ const struct obs_source_info group_info = {
 
 static inline obs_scene_t *create_id(obs_canvas_t *canvas, const char *id, const char *name)
 {
-	struct obs_source *source = obs_source_create_canvas(canvas, id, name, NULL, NULL);
+	struct obs_source *source = obs_source_create_canvas(canvas, id, name, NULL);
 	return source->context.data;
 }
 
@@ -1837,10 +1764,8 @@ static inline obs_source_t *new_ref(obs_source_t *source)
 }
 
 static inline void duplicate_item_data(struct obs_scene_item *dst, struct obs_scene_item *src,
-				       bool defer_texture_update, bool duplicate_hotkeys)
+				       bool defer_texture_update)
 {
-	struct obs_scene *dst_scene = dst->parent;
-
 	if (!src->user_visible)
 		set_visibility(dst, false);
 
@@ -1863,41 +1788,6 @@ static inline void duplicate_item_data(struct obs_scene_item *dst, struct obs_sc
 	dst->bounds = src->bounds;
 	dst->crop_to_bounds = src->crop_to_bounds;
 	dst->bounds_crop = src->bounds_crop;
-
-	if (src->show_transition) {
-		obs_source_t *transition =
-			obs_source_duplicate(src->show_transition, obs_source_get_name(src->show_transition), true);
-		obs_sceneitem_set_transition(dst, true, transition);
-		obs_source_release(transition);
-	}
-	if (src->hide_transition) {
-		obs_source_t *transition =
-			obs_source_duplicate(src->hide_transition, obs_source_get_name(src->hide_transition), true);
-		obs_sceneitem_set_transition(dst, false, transition);
-		obs_source_release(transition);
-	}
-	dst->show_transition_duration = src->show_transition_duration;
-	dst->hide_transition_duration = src->hide_transition_duration;
-
-	if (duplicate_hotkeys && !dst_scene->source->context.private) {
-		struct dstr show = {0};
-		struct dstr hide = {0};
-		obs_data_array_t *data0 = NULL;
-		obs_data_array_t *data1 = NULL;
-
-		obs_hotkey_pair_save(src->toggle_visibility, &data0, &data1);
-		obs_hotkey_pair_load(dst->toggle_visibility, data0, data1);
-
-		/* Fix scene item ID */
-		dstr_printf(&show, "libobs.show_scene_item.%" PRIi64, dst->id);
-		dstr_printf(&hide, "libobs.hide_scene_item.%" PRIi64, dst->id);
-		obs_hotkey_pair_set_names(dst->toggle_visibility, show.array, hide.array);
-
-		obs_data_array_release(data0);
-		obs_data_array_release(data1);
-		dstr_free(&show);
-		dstr_free(&hide);
-	}
 
 	obs_sceneitem_set_crop(dst, &src->crop);
 	obs_sceneitem_set_locked(dst, src->locked);
@@ -1971,7 +1861,7 @@ obs_scene_t *obs_scene_duplicate(obs_scene_t *scene, const char *name, enum obs_
 				continue;
 			}
 
-			duplicate_item_data(new_item, item, false, false);
+			duplicate_item_data(new_item, item, false);
 
 			obs_source_release(source);
 		}
@@ -2143,107 +2033,6 @@ static obs_sceneitem_t *sceneitem_get_ref(obs_sceneitem_t *si)
 	return NULL;
 }
 
-static bool hotkey_show_sceneitem(void *data, obs_hotkey_pair_id id, obs_hotkey_t *hotkey, bool pressed)
-{
-	UNUSED_PARAMETER(id);
-	UNUSED_PARAMETER(hotkey);
-
-	obs_sceneitem_t *si = sceneitem_get_ref(data);
-	if (pressed && si && !si->user_visible) {
-		obs_sceneitem_set_visible(si, true);
-		obs_sceneitem_release(si);
-		return true;
-	}
-
-	obs_sceneitem_release(si);
-	return false;
-}
-
-static bool hotkey_hide_sceneitem(void *data, obs_hotkey_pair_id id, obs_hotkey_t *hotkey, bool pressed)
-{
-	UNUSED_PARAMETER(id);
-	UNUSED_PARAMETER(hotkey);
-
-	obs_sceneitem_t *si = sceneitem_get_ref(data);
-	if (pressed && si && si->user_visible) {
-		obs_sceneitem_set_visible(si, false);
-		obs_sceneitem_release(si);
-		return true;
-	}
-
-	obs_sceneitem_release(si);
-	return false;
-}
-
-static void init_hotkeys(obs_scene_t *scene, obs_sceneitem_t *item, const char *name)
-{
-	struct obs_data_array *hotkey_array;
-	obs_data_t *hotkey_data = scene->source->context.hotkey_data;
-
-	struct dstr show = {0};
-	struct dstr hide = {0};
-	struct dstr legacy = {0};
-	struct dstr show_desc = {0};
-	struct dstr hide_desc = {0};
-
-	dstr_printf(&show, "libobs.show_scene_item.%" PRIi64, item->id);
-	dstr_printf(&hide, "libobs.hide_scene_item.%" PRIi64, item->id);
-
-	dstr_copy(&show_desc, obs->hotkeys.sceneitem_show);
-	dstr_replace(&show_desc, "%1", name);
-	dstr_copy(&hide_desc, obs->hotkeys.sceneitem_hide);
-	dstr_replace(&hide_desc, "%1", name);
-
-	/* Check if legacy keys exists, migrate if necessary */
-	dstr_printf(&legacy, "libobs.show_scene_item.%s", name);
-	hotkey_array = obs_data_get_array(hotkey_data, legacy.array);
-	if (hotkey_array) {
-		obs_data_set_array(hotkey_data, show.array, hotkey_array);
-		obs_data_array_release(hotkey_array);
-	}
-
-	dstr_printf(&legacy, "libobs.hide_scene_item.%s", name);
-	hotkey_array = obs_data_get_array(hotkey_data, legacy.array);
-	if (hotkey_array) {
-		obs_data_set_array(hotkey_data, hide.array, hotkey_array);
-		obs_data_array_release(hotkey_array);
-	}
-
-	item->toggle_visibility = obs_hotkey_pair_register_source(scene->source, show.array, show_desc.array,
-								  hide.array, hide_desc.array, hotkey_show_sceneitem,
-								  hotkey_hide_sceneitem, item, item);
-
-	dstr_free(&show);
-	dstr_free(&hide);
-	dstr_free(&legacy);
-	dstr_free(&show_desc);
-	dstr_free(&hide_desc);
-}
-
-static void sceneitem_rename_hotkey(const obs_sceneitem_t *scene_item, const char *new_name)
-{
-	struct dstr show_desc = {0};
-	struct dstr hide_desc = {0};
-
-	dstr_copy(&show_desc, obs->hotkeys.sceneitem_show);
-	dstr_replace(&show_desc, "%1", new_name);
-	dstr_copy(&hide_desc, obs->hotkeys.sceneitem_hide);
-	dstr_replace(&hide_desc, "%1", new_name);
-
-	obs_hotkey_pair_set_descriptions(scene_item->toggle_visibility, show_desc.array, hide_desc.array);
-
-	dstr_free(&show_desc);
-	dstr_free(&hide_desc);
-}
-
-static void sceneitem_renamed(void *param, calldata_t *data)
-{
-	obs_sceneitem_t *scene_item = param;
-	const char *name = calldata_string(data, "new_name");
-
-	sceneitem_rename_hotkey(scene_item, name);
-}
-
 static inline bool source_has_audio(obs_source_t *source)
 {
 	return (source->info.output_flags & (OBS_SOURCE_AUDIO | OBS_SOURCE_COMPOSITE)) != 0;
@@ -2296,7 +2085,6 @@ static obs_sceneitem_t *obs_scene_add_internal(obs_scene_t *scene, obs_source_t 
 	item->is_group = strcmp(source->info.id, group_info.id) == 0;
 	item->is_scene = strcmp(source->info.id, scene_info.id) == 0;
 	item->private_settings = obs_data_create();
-	item->toggle_visibility = OBS_INVALID_HOTKEY_PAIR_ID;
 	item->absolute_coordinates = scene->absolute_coordinates;
 	os_atomic_set_long(&item->active_refs, 1);
 	vec2_set(&item->scale, 1.0f, 1.0f);
@@ -2339,11 +2127,6 @@ static obs_sceneitem_t *obs_scene_add_internal(obs_scene_t *scene, obs_source_t 
 
 	full_unlock(scene);
 
-	if (!scene->source->context.private)
-		init_hotkeys(scene, item, obs_source_get_name(source));
-
-	signal_handler_connect(obs_source_get_signal_handler(source), "rename", sceneitem_renamed, item);
-
 	return item;
 
 release_source_and_fail:
@@ -2376,14 +2159,7 @@ static void obs_sceneitem_destroy(obs_sceneitem_t *item)
 			obs_leave_graphics();
 		}
 		obs_data_release(item->private_settings);
-		obs_hotkey_pair_unregister(item->toggle_visibility);
 		pthread_mutex_destroy(&item->actions_mutex);
-		signal_handler_disconnect(obs_source_get_signal_handler(item->source), "rename", sceneitem_renamed,
-					  item);
-		if (item->show_transition)
-			obs_source_release(item->show_transition);
-		if (item->hide_transition)
-			obs_source_release(item->hide_transition);
 		if (item->source)
 			obs_source_release(item->source);
 		da_free(item->audio_actions);
@@ -2417,8 +2193,6 @@ static void obs_sceneitem_remove_internal(obs_sceneitem_t *item)
 	detach_sceneitem(item);
 	signal_item_remove(parent, item);
 
-	obs_sceneitem_set_transition(item, true, NULL);
-	obs_sceneitem_set_transition(item, false, NULL);
 }
 
 void obs_sceneitem_remove(obs_sceneitem_t *item)
@@ -2999,17 +2773,6 @@ bool obs_sceneitem_visible(const obs_sceneitem_t *item)
 	return item ? item->user_visible : false;
 }
 
-static bool group_item_transition(obs_scene_t *scene, obs_sceneitem_t *item, void *param)
-{
-	if (!param || !item)
-		return true;
-	const bool visible = *(bool *)param;
-	if (obs_sceneitem_visible(item))
-		obs_sceneitem_do_transition(item, visible);
-	UNUSED_PARAMETER(scene);
-	return true;
-}
-
 bool obs_sceneitem_set_visible(obs_sceneitem_t *item, bool visible)
 {
 	struct calldata cd;
@@ -3024,10 +2787,6 @@ bool obs_sceneitem_set_visible(obs_sceneitem_t *item, bool visible)
 
 	if (!item->parent)
 		return false;
-
-	obs_sceneitem_do_transition(item, visible);
-	if (obs_sceneitem_is_group(item))
-		obs_sceneitem_group_enum_items(item, group_item_transition, &visible);
 
 	item->user_visible = visible;
 
@@ -3670,7 +3429,7 @@ void obs_sceneitem_group_ungroup(obs_sceneitem_t *item)
 
 		remove_group_transform(item, last);
 		dst = obs_scene_add_internal(scene, last->source, insert_after, 0);
-		duplicate_item_data(dst, last, true, true);
+		duplicate_item_data(dst, last, true);
 		apply_group_transform(last, item);
 
 		if (!last->next)
@@ -3837,21 +3596,6 @@ static obs_sceneitem_t *get_sceneitem_parent_group(obs_scene_t *scene, obs_scene
 	return NULL;
 }
 
-static void obs_sceneitem_move_hotkeys(obs_scene_t *parent, obs_sceneitem_t *item)
-{
-	obs_data_array_t *data0 = NULL;
-	obs_data_array_t *data1 = NULL;
-
-	obs_hotkey_pair_save(item->toggle_visibility, &data0, &data1);
-	obs_hotkey_pair_unregister(item->toggle_visibility);
-
-	init_hotkeys(parent, item, obs_source_get_name(item->source));
-	obs_hotkey_pair_load(item->toggle_visibility, data0, data1);
-
-	obs_data_array_release(data0);
-	obs_data_array_release(data1);
-}
-
 bool obs_scene_reorder_items2(obs_scene_t *scene, struct obs_sceneitem_order_info *item_order, size_t item_order_size)
 {
 	if (!scene || !item_order_size || !item_order)
@@ -3905,9 +3649,6 @@ bool obs_scene_reorder_items2(obs_scene_t *scene, struct obs_sceneitem_order_inf
 				if (!sub_scene->first_item)
 					sub_scene->first_item = sub_item;
 
-				/* Move hotkeys into group */
-				obs_sceneitem_move_hotkeys(sub_scene, sub_item);
-
 				sub_item->prev = sub_prev;
 				sub_item->next = NULL;
 				sub_item->parent = sub_scene;
@@ -3924,10 +3665,6 @@ bool obs_scene_reorder_items2(obs_scene_t *scene, struct obs_sceneitem_order_inf
 			full_unlock(sub_scene);
 			obs_scene_release(sub_scene);
 		}
-
-		/* Move item hotkeys out of group */
-		if (item->parent && obs_scene_is_group(item->parent))
-			obs_sceneitem_move_hotkeys(scene, item);
 
 		item->prev = prev;
 		item->next = NULL;
@@ -4001,130 +3738,6 @@ void obs_sceneitem_force_update_transform(obs_sceneitem_t *item)
 
 	if (os_atomic_set_bool(&item->update_transform, false))
 		update_item_transform(item, false);
-}
-
-void obs_sceneitem_set_transition(obs_sceneitem_t *item, bool show, obs_source_t *transition)
-{
-	if (!item)
-		return;
-
-	obs_source_t **target = show ? &item->show_transition : &item->hide_transition;
-	if (*target)
-		obs_source_release(*target);
-	*target = obs_source_get_ref(transition);
-}
-
-obs_source_t *obs_sceneitem_get_transition(obs_sceneitem_t *item, bool show)
-{
-	if (!item)
-		return NULL;
-
-	return show ? item->show_transition : item->hide_transition;
-}
-
-void obs_sceneitem_set_transition_duration(obs_sceneitem_t *item, bool show, uint32_t duration_ms)
-{
-	if (!item)
-		return;
-	if (show)
-		item->show_transition_duration = duration_ms;
-	else
-		item->hide_transition_duration = duration_ms;
-}
-
-uint32_t obs_sceneitem_get_transition_duration(obs_sceneitem_t *item, bool show)
-{
-	if (!item)
-		return 0;
-	return show ? item->show_transition_duration : item->hide_transition_duration;
-}
-
-void obs_sceneitem_transition_stop(void *data, calldata_t *calldata)
-{
-	obs_source_t *parent = data;
-	obs_source_t *transition;
-	calldata_get_ptr(calldata, "source", &transition);
-	obs_source_remove_active_child(parent, transition);
-	signal_handler_t *sh = obs_source_get_signal_handler(transition);
-	if (sh)
-		signal_handler_disconnect(sh, "transition_stop", obs_sceneitem_transition_stop, parent);
-}
-
-void obs_sceneitem_do_transition(obs_sceneitem_t *item, bool visible)
-{
-	if (!item)
-		return;
-
-	if (transition_active(item->show_transition))
-		obs_transition_force_stop(item->show_transition);
-
-	if (transition_active(item->hide_transition))
-		obs_transition_force_stop(item->hide_transition);
-
-	obs_source_t *transition = obs_sceneitem_get_transition(item, visible);
-	if (!transition)
-		return;
-
-	int duration = (int)obs_sceneitem_get_transition_duration(item, visible);
-
-	const int cx = obs_source_get_width(item->source);
-	const int cy = obs_source_get_height(item->source);
-	obs_transition_set_size(transition, cx, cy);
-	obs_transition_set_alignment(transition, OBS_ALIGN_CENTER);
-	obs_transition_set_scale_type(transition, OBS_TRANSITION_SCALE_ASPECT);
-
-	if (duration == 0)
-		duration = 300;
-
-	obs_scene_t *scene = obs_sceneitem_get_scene(item);
-	obs_source_t *parent = obs_scene_get_source(scene);
-	obs_source_add_active_child(parent, transition);
-
-	signal_handler_t *sh = obs_source_get_signal_handler(transition);
-	if (sh)
-		signal_handler_connect(sh, "transition_stop", obs_sceneitem_transition_stop, parent);
-
-	if (!visible) {
-		obs_transition_set(transition, item->source);
-		obs_transition_start(transition, OBS_TRANSITION_MODE_AUTO, duration, NULL);
-	} else {
-		obs_transition_set(transition, NULL);
-		obs_transition_start(transition, OBS_TRANSITION_MODE_AUTO, duration, item->source);
-	}
-}
-
-void obs_sceneitem_transition_load(struct obs_scene_item *item, obs_data_t *data, bool show)
-{
-	if (!item || !data)
-		return;
-	const char *id = obs_data_get_string(data, "id");
-	if (id && strlen(id)) {
-		const char *tn = obs_data_get_string(data, "name");
-		obs_data_t *s = obs_data_get_obj(data, "transition");
-		obs_source_t *t = obs_source_create_private(id, tn, s);
-		obs_sceneitem_set_transition(item, show, t);
-		obs_source_release(t);
-		obs_data_release(s);
-	} else {
-		obs_sceneitem_set_transition(item, show, NULL);
-	}
-	obs_sceneitem_set_transition_duration(item, show, (uint32_t)obs_data_get_int(data, "duration"));
-}
-
-obs_data_t *obs_sceneitem_transition_save(struct obs_scene_item *item, bool show)
-{
-	obs_data_t *data = obs_data_create();
-	struct obs_source *transition = show ? item->show_transition : item->hide_transition;
-	if (transition) {
-		obs_data_set_string(data, "id", obs_source_get_unversioned_id(transition));
-		obs_data_set_string(data, "versioned_id", obs_source_get_id(transition));
-		obs_data_set_string(data, "name", obs_source_get_name(transition));
-		obs_data_t *s = obs_source_get_settings(transition);
-		obs_data_set_obj(data, "transition", s);
-		obs_data_release(s);
-	}
-	obs_data_set_int(data, "duration", show ? item->show_transition_duration : item->hide_transition_duration);
-	return data;
 }
 
 void obs_scene_prune_sources(obs_scene_t *scene)

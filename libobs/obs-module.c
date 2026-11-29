@@ -176,7 +176,6 @@ int obs_open_module(obs_module_t **module, const char *path, const char *data_pa
 	da_init(mod.sources);
 	da_init(mod.outputs);
 	da_init(mod.encoders);
-	da_init(mod.services);
 
 	if (mod.file) {
 		blog(LOG_DEBUG, "Loading module: %s", mod.file);
@@ -210,7 +209,6 @@ bool obs_create_disabled_module(obs_module_t **module, const char *path, const c
 	da_init(mod.sources);
 	da_init(mod.outputs);
 	da_init(mod.encoders);
-	da_init(mod.services);
 
 	obs_module_load_metadata(&mod);
 
@@ -315,14 +313,6 @@ void obs_module_add_encoder(obs_module_t *module, const char *id)
 	char *encoder_id = bstrdup(id);
 	if (module) {
 		da_push_back(module->encoders, &encoder_id);
-	}
-}
-
-void obs_module_add_service(obs_module_t *module, const char *id)
-{
-	char *service_id = bstrdup(id);
-	if (module) {
-		da_push_back(module->services, &service_id);
 	}
 }
 
@@ -870,11 +860,6 @@ void free_module(struct obs_module *mod)
 	}
 	da_free(mod->encoders);
 
-	for (size_t i = 0; i < mod->services.num; i++) {
-		bfree(mod->services.array[i]);
-	}
-	da_free(mod->services);
-
 	if (mod->metadata) {
 		free_module_metadata(mod->metadata);
 		bfree(mod->metadata);
@@ -985,7 +970,6 @@ cleanup:
 #define source_warn(format, ...) blog(LOG_WARNING, "obs_register_source: " format, ##__VA_ARGS__)
 #define output_warn(format, ...) blog(LOG_WARNING, "obs_register_output: " format, ##__VA_ARGS__)
 #define encoder_warn(format, ...) blog(LOG_WARNING, "obs_register_encoder: " format, ##__VA_ARGS__)
-#define service_warn(format, ...) blog(LOG_WARNING, "obs_register_service: " format, ##__VA_ARGS__)
 
 void obs_register_source_s(const struct obs_source_info *info, size_t size)
 {
@@ -996,8 +980,6 @@ void obs_register_source_s(const struct obs_source_info *info, size_t size)
 		array = &obs->input_types;
 	} else if (info->type == OBS_SOURCE_TYPE_FILTER) {
 		array = &obs->filter_types;
-	} else if (info->type == OBS_SOURCE_TYPE_TRANSITION) {
-		array = &obs->transition_types;
 	} else if (info->type != OBS_SOURCE_TYPE_SCENE) {
 		source_warn("Tried to register unknown source type: %u", info->type);
 		goto error;
@@ -1032,18 +1014,6 @@ void obs_register_source_s(const struct obs_source_info *info, size_t size)
 			data.output_flags |= OBS_SOURCE_ASYNC;
 	}
 
-	if (data.type == OBS_SOURCE_TYPE_TRANSITION) {
-		if (data.get_width)
-			source_warn("get_width ignored registering "
-				    "transition '%s'",
-				    data.id);
-		if (data.get_height)
-			source_warn("get_height ignored registering "
-				    "transition '%s'",
-				    data.id);
-		data.output_flags |= OBS_SOURCE_COMPOSITE | OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW;
-	}
-
 	if ((data.output_flags & OBS_SOURCE_COMPOSITE) != 0) {
 		if ((data.output_flags & OBS_SOURCE_AUDIO) != 0) {
 			source_warn("Source '%s': Composite sources "
@@ -1062,8 +1032,8 @@ void obs_register_source_s(const struct obs_source_info *info, size_t size)
 #define CHECK_REQUIRED_VAL_(info, val, func) CHECK_REQUIRED_VAL(struct obs_source_info, info, val, func)
 	CHECK_REQUIRED_VAL_(info, get_name, obs_register_source);
 
-	if (info->type != OBS_SOURCE_TYPE_FILTER && info->type != OBS_SOURCE_TYPE_TRANSITION &&
-	    (info->output_flags & OBS_SOURCE_VIDEO) != 0 && (info->output_flags & OBS_SOURCE_ASYNC) == 0) {
+	if (info->type != OBS_SOURCE_TYPE_FILTER && (info->output_flags & OBS_SOURCE_VIDEO) != 0 &&
+	    (info->output_flags & OBS_SOURCE_ASYNC) == 0) {
 		CHECK_REQUIRED_VAL_(info, get_width, obs_register_source);
 		CHECK_REQUIRED_VAL_(info, get_height, obs_register_source);
 	}
@@ -1108,9 +1078,6 @@ void obs_register_output_s(const struct obs_output_info *info, size_t size)
 	CHECK_REQUIRED_VAL_(info, start, obs_register_output);
 	CHECK_REQUIRED_VAL_(info, stop, obs_register_output);
 
-	if (info->flags & OBS_OUTPUT_SERVICE)
-		CHECK_REQUIRED_VAL_(info, protocols, obs_register_output);
-
 	if (info->flags & OBS_OUTPUT_ENCODED) {
 		CHECK_REQUIRED_VAL_(info, encoded_packet, obs_register_output);
 	} else {
@@ -1128,23 +1095,6 @@ void obs_register_output_s(const struct obs_output_info *info, size_t size)
 #undef CHECK_REQUIRED_VAL_
 
 	REGISTER_OBS_DEF(size, obs_output_info, obs->output_types, info);
-
-	if (info->flags & OBS_OUTPUT_SERVICE) {
-		char **protocols = strlist_split(info->protocols, ';', false);
-		for (char **protocol = protocols; *protocol; ++protocol) {
-			bool skip = false;
-			for (size_t i = 0; i < obs->data.protocols.num; i++) {
-				if (strcmp(*protocol, obs->data.protocols.array[i]) == 0)
-					skip = true;
-			}
-
-			if (skip)
-				continue;
-			char *new_prtcl = bstrdup(*protocol);
-			da_push_back(obs->data.protocols, &new_prtcl);
-		}
-		strlist_free(protocols);
-	}
 
 	if (loadingModule) {
 		char *output_id = bstrdup(info->id);
@@ -1197,33 +1147,4 @@ void obs_register_encoder_s(const struct obs_encoder_info *info, size_t size)
 
 error:
 	HANDLE_ERROR(size, obs_encoder_info, info);
-}
-
-void obs_register_service_s(const struct obs_service_info *info, size_t size)
-{
-	if (find_service(info->id)) {
-		service_warn("Service id '%s' already exists!  "
-			     "Duplicate library?",
-			     info->id);
-		goto error;
-	}
-
-#define CHECK_REQUIRED_VAL_(info, val, func) CHECK_REQUIRED_VAL(struct obs_service_info, info, val, func)
-	CHECK_REQUIRED_VAL_(info, get_name, obs_register_service);
-	CHECK_REQUIRED_VAL_(info, create, obs_register_service);
-	CHECK_REQUIRED_VAL_(info, destroy, obs_register_service);
-	CHECK_REQUIRED_VAL_(info, get_protocol, obs_register_service);
-#undef CHECK_REQUIRED_VAL_
-
-	REGISTER_OBS_DEF(size, obs_service_info, obs->service_types, info);
-
-	if (loadingModule) {
-		char *service_id = bstrdup(info->id);
-		da_push_back(loadingModule->services, &service_id);
-	}
-
-	return;
-
-error:
-	HANDLE_ERROR(size, obs_service_info, info);
 }

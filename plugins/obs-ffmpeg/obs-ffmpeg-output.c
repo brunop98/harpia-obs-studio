@@ -38,7 +38,7 @@ static void ffmpeg_output_set_last_error(struct ffmpeg_data *data, const char *e
 	data->last_error = bstrdup(error);
 }
 
-void ffmpeg_log_error(int log_level, struct ffmpeg_data *data, const char *format, ...)
+static void ffmpeg_log_error(int log_level, struct ffmpeg_data *data, const char *format, ...)
 {
 	va_list args;
 	char out[4096];
@@ -382,7 +382,6 @@ static inline bool init_streams(struct ffmpeg_data *data)
 
 static inline bool open_output_file(struct ffmpeg_data *data)
 {
-	const AVOutputFormat *format = data->output->oformat;
 	int ret;
 
 	AVDictionary *dict = NULL;
@@ -405,19 +404,21 @@ static inline bool open_output_file(struct ffmpeg_data *data)
 		dstr_free(&str);
 	}
 
-	if ((format->flags & AVFMT_NOFILE) == 0) {
-		ret = avio_open2(&data->output->pb, data->config.url, AVIO_FLAG_WRITE, NULL, &dict);
-		if (ret < 0) {
-			ffmpeg_log_error(LOG_WARNING, data, "Couldn't open '%s', %s", data->config.url,
-					 av_err2str(ret));
-			av_dict_free(&dict);
-			return false;
-		}
+	// Use the file protocol even when the path contains a colon.
+	struct dstr file_url = {0};
+	dstr_printf(&file_url, "file:%s", data->config.path);
+	ret = avio_open2(&data->output->pb, file_url.array, AVIO_FLAG_WRITE, NULL, &dict);
+	dstr_free(&file_url);
+	if (ret < 0) {
+		ffmpeg_log_error(LOG_WARNING, data, "Couldn't open '%s', %s", data->config.path, av_err2str(ret));
+		av_dict_free(&dict);
+		return false;
 	}
 
 	ret = avformat_write_header(data->output, &dict);
 	if (ret < 0) {
-		ffmpeg_log_error(LOG_WARNING, data, "Error opening '%s': %s", data->config.url, av_err2str(ret));
+		ffmpeg_log_error(LOG_WARNING, data, "Error opening '%s': %s", data->config.path, av_err2str(ret));
+		av_dict_free(&dict);
 		return false;
 	}
 
@@ -465,7 +466,7 @@ static void close_audio(struct ffmpeg_data *data)
 	}
 }
 
-void ffmpeg_data_free(struct ffmpeg_data *data)
+static void ffmpeg_data_free(struct ffmpeg_data *data)
 {
 	if (data->initialized)
 		av_write_trailer(data->output);
@@ -479,9 +480,7 @@ void ffmpeg_data_free(struct ffmpeg_data *data)
 	}
 
 	if (data->output) {
-		if ((data->output->oformat->flags & AVFMT_NOFILE) == 0)
-			avio_close(data->output->pb);
-
+		avio_closep(&data->output->pb);
 		avformat_free_context(data->output);
 	}
 
@@ -499,45 +498,29 @@ static inline const char *safe_str(const char *s)
 		return s;
 }
 
-bool ffmpeg_data_init(struct ffmpeg_data *data, struct ffmpeg_cfg *config)
+static bool ffmpeg_data_init(struct ffmpeg_data *data, const struct ffmpeg_cfg *config)
 {
-	bool is_rtmp = false;
-
 	memset(data, 0, sizeof(struct ffmpeg_data));
 	data->config = *config;
 	data->num_audio_streams = config->audio_mix_count;
 	data->audio_tracks = config->audio_tracks;
-	if (!config->url || !*config->url)
+	if (!config->path || !*config->path)
 		return false;
 
-	avformat_network_init();
-
-	is_rtmp = (astrcmpi_n(config->url, "rtmp://", 7) == 0);
-
-	const AVOutputFormat *output_format = av_guess_format(is_rtmp ? "flv" : data->config.format_name,
-							      data->config.url,
-							      is_rtmp ? NULL : data->config.format_mime_type);
-
-	if (output_format == NULL) {
+	const AVOutputFormat *output_format = av_guess_format(config->format_name, config->path, config->format_mime_type);
+	if (!output_format || (output_format->flags & AVFMT_NOFILE)) {
 		ffmpeg_log_error(LOG_WARNING, data,
-				 "Couldn't find matching output format with "
-				 "parameters: name=%s, url=%s, mime=%s",
-				 safe_str(is_rtmp ? "flv" : data->config.format_name), safe_str(data->config.url),
-				 safe_str(is_rtmp ? NULL : data->config.format_mime_type));
+				 "Couldn't find a file muxer with name=%s, path=%s, mime=%s",
+				 safe_str(config->format_name), config->path, safe_str(config->format_mime_type));
 
 		goto fail;
 	}
 
-	avformat_alloc_output_context2(&data->output, output_format, NULL, data->config.url);
+	avformat_alloc_output_context2(&data->output, output_format, NULL, config->path);
 
 	if (!data->output) {
 		ffmpeg_log_error(LOG_WARNING, data, "Couldn't create avformat context");
 		goto fail;
-	}
-
-	if (is_rtmp) {
-		data->config.audio_encoder_id = AV_CODEC_ID_AAC;
-		data->config.video_encoder_id = AV_CODEC_ID_H264;
 	}
 
 	if (!init_streams(data))
@@ -609,9 +592,6 @@ static void ffmpeg_output_destroy(void *data)
 	struct ffmpeg_output *output = data;
 
 	if (output) {
-		if (output->connecting)
-			pthread_join(output->start_thread, NULL);
-
 		ffmpeg_output_full_stop(output);
 
 		pthread_mutex_destroy(&output->write_mutex);
@@ -946,11 +926,20 @@ static int get_audio_mix_count(int audio_mix_mask)
 	return mix_count;
 }
 
-static bool try_connect(struct ffmpeg_output *output)
+static bool ffmpeg_output_start(void *data)
 {
+	struct ffmpeg_output *output = data;
+	if (!obs_output_can_begin_data_capture(output->output, 0))
+		return false;
+
+	os_atomic_set_bool(&output->stopping, false);
+	output->audio_start_ts = 0;
+	output->video_start_ts = 0;
+	output->total_bytes = 0;
+
 	video_t *video = obs_output_video(output->output);
 	const struct video_output_info *voi = video_output_get_info(video);
-	struct ffmpeg_cfg config;
+	struct ffmpeg_cfg config = {0};
 	obs_data_t *settings;
 	bool success;
 	int ret;
@@ -959,7 +948,7 @@ static bool try_connect(struct ffmpeg_output *output)
 
 	obs_data_set_default_int(settings, "gop_size", 120);
 
-	config.url = obs_data_get_string(settings, "url");
+	config.path = obs_data_get_string(settings, "url");
 	config.format_name = get_string_or_null(settings, "format_name");
 	config.format_mime_type = get_string_or_null(settings, "format_mime_type");
 	config.muxer_settings = obs_data_get_string(settings, "muxer_settings");
@@ -967,9 +956,7 @@ static bool try_connect(struct ffmpeg_output *output)
 	config.audio_bitrate = (int)obs_data_get_int(settings, "audio_bitrate");
 	config.gop_size = (int)obs_data_get_int(settings, "gop_size");
 	config.video_encoder = get_string_or_null(settings, "video_encoder");
-	config.video_encoder_id = (int)obs_data_get_int(settings, "video_encoder_id");
 	config.audio_encoder = get_string_or_null(settings, "audio_encoder");
-	config.audio_encoder_id = (int)obs_data_get_int(settings, "audio_encoder_id");
 	config.video_settings = obs_data_get_string(settings, "video_settings");
 	config.audio_settings = obs_data_get_string(settings, "audio_settings");
 	config.scale_width = (int)obs_data_get_int(settings, "scale_width");
@@ -1013,6 +1000,7 @@ static bool try_connect(struct ffmpeg_output *output)
 
 	if (config.format == AV_PIX_FMT_NONE) {
 		blog(LOG_DEBUG, "invalid pixel format used for FFmpeg output");
+		obs_data_release(settings);
 		return false;
 	}
 
@@ -1052,53 +1040,24 @@ static bool try_connect(struct ffmpeg_output *output)
 
 	struct audio_convert_info aci = {.format = output->ff_data.audio_format};
 
-	output->active = true;
-
-	if (!obs_output_can_begin_data_capture(output->output, 0))
-		return false;
-
 	ret = pthread_create(&output->write_thread, NULL, write_thread, output);
 	if (ret != 0) {
-		ffmpeg_log_error(LOG_WARNING, &output->ff_data,
-				 "ffmpeg_output_start: failed to create write "
-				 "thread.");
-		ffmpeg_output_full_stop(output);
+		const char *error = "Failed to start the FFmpeg file writer.";
+		blog(LOG_WARNING, "%s", error);
+		obs_output_set_last_error(output->output, error);
+		ffmpeg_data_free(&output->ff_data);
 		return false;
 	}
+	output->write_thread_active = true;
+	output->active = true;
 
 	obs_output_set_video_conversion(output->output, NULL);
 	obs_output_set_audio_conversion(output->output, &aci);
-	obs_output_begin_data_capture(output->output, 0);
-	output->write_thread_active = true;
-	return true;
-}
-
-static void *start_thread(void *data)
-{
-	struct ffmpeg_output *output = data;
-
-	if (!try_connect(output))
-		obs_output_signal_stop(output->output, OBS_OUTPUT_CONNECT_FAILED);
-
-	output->connecting = false;
-	return NULL;
-}
-
-static bool ffmpeg_output_start(void *data)
-{
-	struct ffmpeg_output *output = data;
-	int ret;
-
-	if (output->connecting)
+	if (!obs_output_begin_data_capture(output->output, 0)) {
+		ffmpeg_deactivate(output);
 		return false;
-
-	os_atomic_set_bool(&output->stopping, false);
-	output->audio_start_ts = 0;
-	output->video_start_ts = 0;
-	output->total_bytes = 0;
-
-	ret = pthread_create(&output->start_thread, NULL, start_thread, output);
-	return (output->connecting = (ret == 0));
+	}
+	return true;
 }
 
 static void ffmpeg_output_full_stop(void *data)

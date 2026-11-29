@@ -47,7 +47,6 @@ struct obs_scene_item;
 struct obs_output;
 struct obs_encoder;
 struct obs_encoder_group;
-struct obs_service;
 struct obs_module;
 struct obs_module_metadata;
 struct obs_fader;
@@ -63,7 +62,6 @@ typedef struct obs_scene_item obs_sceneitem_t;
 typedef struct obs_output obs_output_t;
 typedef struct obs_encoder obs_encoder_t;
 typedef struct obs_encoder_group obs_encoder_group_t;
-typedef struct obs_service obs_service_t;
 typedef struct obs_module obs_module_t;
 typedef struct obs_module_metadata obs_module_metadata_t;
 typedef struct obs_fader obs_fader_t;
@@ -74,15 +72,12 @@ typedef struct obs_weak_object obs_weak_object_t;
 typedef struct obs_weak_source obs_weak_source_t;
 typedef struct obs_weak_output obs_weak_output_t;
 typedef struct obs_weak_encoder obs_weak_encoder_t;
-typedef struct obs_weak_service obs_weak_service_t;
 typedef struct obs_weak_canvas obs_weak_canvas_t;
 
 #include "obs-source.h"
 #include "obs-encoder.h"
 #include "obs-output.h"
-#include "obs-service.h"
 #include "obs-audio-controls.h"
-#include "obs-hotkey.h"
 
 /**
  * @file
@@ -403,12 +398,6 @@ EXPORT void obs_set_locale(const char *locale);
 /** @return the current locale */
 EXPORT const char *obs_get_locale(void);
 
-/** Initialize the Windows-specific crash handler */
-
-#ifdef _WIN32
-EXPORT void obs_init_win32_crash_handler(void);
-#endif
-
 /**
  * Returns the profiler name store (see util/profiler.h) used by OBS, which is
  * either a name store passed to obs_startup, an internal name store, or NULL
@@ -541,9 +530,6 @@ EXPORT void obs_module_add_output(obs_module_t *module, const char *id);
 /** Adds an encoder type id to the module provided encoders list */
 EXPORT void obs_module_add_encoder(obs_module_t *module, const char *id);
 
-/** Adds an encoder service id to the module provided services list */
-EXPORT void obs_module_add_service(obs_module_t *module, const char *id);
-
 /**
  * Adds a module search path to be used with obs_find_modules.  If the search
  * path strings contain %module%, that text will be replaced with the module
@@ -655,7 +641,7 @@ EXPORT bool obs_get_module_allow_disable(const char *name);
  */
 EXPORT char *obs_module_get_config_path(obs_module_t *module, const char *file);
 
-/** Enumerates all source types (inputs, filters, transitions, etc).  */
+/** Enumerates all source types.  */
 EXPORT bool obs_enum_source_types(size_t idx, const char **id);
 
 /**
@@ -677,22 +663,11 @@ EXPORT const char *obs_get_latest_input_type_id(const char *unversioned_id);
  */
 EXPORT bool obs_enum_filter_types(size_t idx, const char **id);
 
-/**
- * Enumerates all available transition source types.
- *
- *   Transitions are sources used to transition between two or more other
- * sources.
- */
-EXPORT bool obs_enum_transition_types(size_t idx, const char **id);
-
 /** Enumerates all available output types. */
 EXPORT bool obs_enum_output_types(size_t idx, const char **id);
 
 /** Enumerates all available encoder types. */
 EXPORT bool obs_enum_encoder_types(size_t idx, const char **id);
-
-/** Enumerates all available service types. */
-EXPORT bool obs_enum_service_types(size_t idx, const char **id);
 
 /** Helper function for entering the OBS graphics context */
 EXPORT void obs_enter_graphics(void);
@@ -741,9 +716,6 @@ EXPORT void obs_enum_outputs(bool (*enum_proc)(void *, obs_output_t *), void *pa
 /** Enumerates encoders */
 EXPORT void obs_enum_encoders(bool (*enum_proc)(void *, obs_encoder_t *), void *param);
 
-/** Enumerates encoders */
-EXPORT void obs_enum_services(bool (*enum_proc)(void *, obs_service_t *), void *param);
-
 /** Enumerates canvases */
 EXPORT void obs_enum_canvases(bool (*enum_proc)(void *, obs_canvas_t *), void *param);
 
@@ -763,20 +735,11 @@ EXPORT obs_source_t *obs_get_source_by_name(const char *name);
  */
 EXPORT obs_source_t *obs_get_source_by_uuid(const char *uuid);
 
-/** Get a transition source by its name. */
-OBS_DEPRECATED EXPORT obs_source_t *obs_get_transition_by_name(const char *name);
-
-/** Get a transition source by its UUID. */
-OBS_DEPRECATED EXPORT obs_source_t *obs_get_transition_by_uuid(const char *uuid);
-
 /** Gets an output by its name. */
 EXPORT obs_output_t *obs_get_output_by_name(const char *name);
 
 /** Gets an encoder by its name. */
 EXPORT obs_encoder_t *obs_get_encoder_by_name(const char *name);
-
-/** Gets an service by its name. */
-EXPORT obs_service_t *obs_get_service_by_name(const char *name);
 
 /** Get a canvas by its name. */
 EXPORT obs_canvas_t *obs_get_canvas_by_name(const char *name);
@@ -859,8 +822,7 @@ enum obs_obj_type {
 	OBS_OBJ_TYPE_SOURCE,
 	OBS_OBJ_TYPE_OUTPUT,
 	OBS_OBJ_TYPE_ENCODER,
-	OBS_OBJ_TYPE_SERVICE,
-	OBS_OBJ_TYPE_CANVAS,
+	OBS_OBJ_TYPE_CANVAS = 5,
 };
 
 EXPORT enum obs_obj_type obs_obj_get_type(void *obj);
@@ -1037,8 +999,9 @@ EXPORT enum obs_module_load_state obs_source_load_state(const char *id);
  *
  *   The "source" context is used for anything related to presenting
  * or modifying video/audio.  Use obs_source_release to release it.
+ * Pass NULL for the reserved argument.
  */
-EXPORT obs_source_t *obs_source_create(const char *id, const char *name, obs_data_t *settings, obs_data_t *hotkey_data);
+EXPORT obs_source_t *obs_source_create(const char *id, const char *name, obs_data_t *settings, obs_data_t *reserved);
 
 EXPORT obs_source_t *obs_source_create_private(const char *id, const char *name, obs_data_t *settings);
 
@@ -1248,10 +1211,7 @@ EXPORT void obs_source_inc_showing(obs_source_t *source);
  * fully active.  If the reference counter was 0, will call the 'activate'
  * callback.
  *
- * Unlike obs_source_inc_showing, this will cause children of this source to be
- * considered showing as well (currently used by transition previews to make
- * the stinger transition show correctly).  obs_source_inc_showing should
- * generally be used instead.
+ * This also marks the source's children as showing.
  */
 EXPORT void obs_source_inc_active(obs_source_t *source);
 
@@ -1290,18 +1250,6 @@ EXPORT void obs_source_set_enabled(obs_source_t *source, bool enabled);
 
 EXPORT bool obs_source_muted(const obs_source_t *source);
 EXPORT void obs_source_set_muted(obs_source_t *source, bool muted);
-
-EXPORT bool obs_source_push_to_mute_enabled(obs_source_t *source);
-EXPORT void obs_source_enable_push_to_mute(obs_source_t *source, bool enabled);
-
-EXPORT uint64_t obs_source_get_push_to_mute_delay(obs_source_t *source);
-EXPORT void obs_source_set_push_to_mute_delay(obs_source_t *source, uint64_t delay);
-
-EXPORT bool obs_source_push_to_talk_enabled(obs_source_t *source);
-EXPORT void obs_source_enable_push_to_talk(obs_source_t *source, bool enabled);
-
-EXPORT uint64_t obs_source_get_push_to_talk_delay(obs_source_t *source);
-EXPORT void obs_source_set_push_to_talk_delay(obs_source_t *source, uint64_t delay);
 
 typedef void (*obs_source_audio_capture_t)(void *param, obs_source_t *source, const struct audio_data *audio_data,
 					   bool muted);
@@ -1562,86 +1510,6 @@ EXPORT void obs_source_media_ended(obs_source_t *source);
 EXPORT obs_canvas_t *obs_source_get_canvas(const obs_source_t *source);
 
 /* ------------------------------------------------------------------------- */
-/* Transition-specific functions */
-enum obs_transition_target {
-	OBS_TRANSITION_SOURCE_A,
-	OBS_TRANSITION_SOURCE_B,
-};
-
-EXPORT obs_source_t *obs_transition_get_source(obs_source_t *transition, enum obs_transition_target target);
-EXPORT void obs_transition_clear(obs_source_t *transition);
-
-EXPORT obs_source_t *obs_transition_get_active_source(obs_source_t *transition);
-
-enum obs_transition_mode {
-	OBS_TRANSITION_MODE_AUTO,
-	OBS_TRANSITION_MODE_MANUAL,
-};
-
-EXPORT bool obs_transition_start(obs_source_t *transition, enum obs_transition_mode mode, uint32_t duration_ms,
-				 obs_source_t *dest);
-
-EXPORT void obs_transition_set(obs_source_t *transition, obs_source_t *source);
-
-EXPORT void obs_transition_set_manual_time(obs_source_t *transition, float t);
-EXPORT void obs_transition_set_manual_torque(obs_source_t *transition, float torque, float clamp);
-
-enum obs_transition_scale_type {
-	OBS_TRANSITION_SCALE_MAX_ONLY,
-	OBS_TRANSITION_SCALE_ASPECT,
-	OBS_TRANSITION_SCALE_STRETCH,
-};
-
-EXPORT void obs_transition_set_scale_type(obs_source_t *transition, enum obs_transition_scale_type type);
-EXPORT enum obs_transition_scale_type obs_transition_get_scale_type(const obs_source_t *transition);
-
-EXPORT void obs_transition_set_alignment(obs_source_t *transition, uint32_t alignment);
-EXPORT uint32_t obs_transition_get_alignment(const obs_source_t *transition);
-
-EXPORT void obs_transition_set_size(obs_source_t *transition, uint32_t cx, uint32_t cy);
-EXPORT void obs_transition_get_size(const obs_source_t *transition, uint32_t *cx, uint32_t *cy);
-
-EXPORT bool obs_transition_is_active(obs_source_t *transition);
-
-/* function used by transitions */
-
-/**
- * Enables fixed transitions (videos or specific types of transitions that
- * are of fixed duration and linearly interpolated
- */
-EXPORT void obs_transition_enable_fixed(obs_source_t *transition, bool enable, uint32_t duration_ms);
-EXPORT bool obs_transition_fixed(obs_source_t *transition);
-
-typedef void (*obs_transition_video_render_callback_t)(void *data, gs_texture_t *a, gs_texture_t *b, float t,
-						       uint32_t cx, uint32_t cy);
-typedef float (*obs_transition_audio_mix_callback_t)(void *data, float t);
-
-EXPORT float obs_transition_get_time(obs_source_t *transition);
-
-EXPORT void obs_transition_force_stop(obs_source_t *transition);
-
-EXPORT void obs_transition_video_render(obs_source_t *transition, obs_transition_video_render_callback_t callback);
-
-EXPORT void obs_transition_video_render2(obs_source_t *transition, obs_transition_video_render_callback_t callback,
-					 gs_texture_t *placeholder_texture);
-
-EXPORT enum gs_color_space obs_transition_video_get_color_space(obs_source_t *transition);
-
-/** Directly renders its sub-source instead of to texture.  Returns false if no
- * longer transitioning */
-EXPORT bool obs_transition_video_render_direct(obs_source_t *transition, enum obs_transition_target target);
-
-EXPORT bool obs_transition_audio_render(obs_source_t *transition, uint64_t *ts_out, struct obs_source_audio_mix *audio,
-					uint32_t mixers, size_t channels, size_t sample_rate,
-					obs_transition_audio_mix_callback_t mix_a_callback,
-					obs_transition_audio_mix_callback_t mix_b_callback);
-
-/* swaps transition sources and textures as an optimization and to reduce
- * memory usage when switching between transitions */
-EXPORT void obs_transition_swap_begin(obs_source_t *tr_dest, obs_source_t *tr_source);
-EXPORT void obs_transition_swap_end(obs_source_t *tr_dest, obs_source_t *tr_source);
-
-/* ------------------------------------------------------------------------- */
 /* Scenes */
 
 /**
@@ -1858,13 +1726,6 @@ static inline obs_scene_t *obs_group_or_scene_from_source(const obs_source_t *so
 EXPORT void obs_sceneitem_defer_group_resize_begin(obs_sceneitem_t *item);
 EXPORT void obs_sceneitem_defer_group_resize_end(obs_sceneitem_t *item);
 
-EXPORT void obs_sceneitem_set_transition(obs_sceneitem_t *item, bool show, obs_source_t *transition);
-EXPORT obs_source_t *obs_sceneitem_get_transition(obs_sceneitem_t *item, bool show);
-EXPORT void obs_sceneitem_set_transition_duration(obs_sceneitem_t *item, bool show, uint32_t duration_ms);
-EXPORT uint32_t obs_sceneitem_get_transition_duration(obs_sceneitem_t *item, bool show);
-EXPORT void obs_sceneitem_do_transition(obs_sceneitem_t *item, bool visible);
-EXPORT void obs_sceneitem_transition_load(struct obs_scene_item *item, obs_data_t *data, bool show);
-EXPORT obs_data_t *obs_sceneitem_transition_save(struct obs_scene_item *item, bool show);
 EXPORT void obs_scene_prune_sources(obs_scene_t *scene);
 
 /* ------------------------------------------------------------------------- */
@@ -1883,8 +1744,9 @@ EXPORT enum obs_module_load_state obs_output_load_state(const char *id);
  *
  *   Outputs allow outputting to file, outputting to network, outputting to
  * directshow, or other custom outputs.
+ * Pass NULL for the reserved argument.
  */
-EXPORT obs_output_t *obs_output_create(const char *id, const char *name, obs_data_t *settings, obs_data_t *hotkey_data);
+EXPORT obs_output_t *obs_output_create(const char *id, const char *name, obs_data_t *settings, obs_data_t *reserved);
 
 /**
  * Adds/releases a reference to an output.  When the last reference is
@@ -1909,29 +1771,7 @@ EXPORT bool obs_output_start(obs_output_t *output);
 /** Stops the output. */
 EXPORT void obs_output_stop(obs_output_t *output);
 
-/**
- * On reconnection, start where it left of on reconnection.  Note however that
- * this option will consume extra memory to continually increase delay while
- * waiting to reconnect.
- */
-#define OBS_OUTPUT_DELAY_PRESERVE (1 << 0)
-
-/**
- * Sets the current output delay, in seconds (if the output supports delay).
- *
- * If delay is currently active, it will set the delay value, but will not
- * affect the current delay, it will only affect the next time the output is
- * activated.
- */
-EXPORT void obs_output_set_delay(obs_output_t *output, uint32_t delay_sec, uint32_t flags);
-
-/** Gets the currently set delay value, in seconds. */
-EXPORT uint32_t obs_output_get_delay(const obs_output_t *output);
-
-/** If delay is active, gets the currently active delay value, in seconds. */
-EXPORT uint32_t obs_output_get_active_delay(const obs_output_t *output);
-
-/** Forces the output to stop.  Usually only used with delay. */
+/** Requests an immediate output stop. */
 EXPORT void obs_output_force_stop(obs_output_t *output);
 
 /** Returns whether the output is active */
@@ -2047,17 +1887,6 @@ EXPORT obs_encoder_t *obs_output_get_video_encoder2(const obs_output_t *output, 
  */
 EXPORT obs_encoder_t *obs_output_get_audio_encoder(const obs_output_t *output, size_t idx);
 
-/** Sets the current service associated with this output. */
-EXPORT void obs_output_set_service(obs_output_t *output, obs_service_t *service);
-
-/** Gets the current service associated with this output. */
-EXPORT obs_service_t *obs_output_get_service(const obs_output_t *output);
-
-/**
- * Sets the reconnect settings.  Set retry_count to 0 to disable reconnecting.
- */
-EXPORT void obs_output_set_reconnect_settings(obs_output_t *output, int retry_count, int retry_sec);
-
 EXPORT uint64_t obs_output_get_total_bytes(const obs_output_t *output);
 EXPORT int obs_output_get_frames_dropped(const obs_output_t *output);
 EXPORT int obs_output_get_total_frames(const obs_output_t *output);
@@ -2112,11 +1941,6 @@ EXPORT uint32_t obs_output_get_height2(const obs_output_t *output, size_t idx);
 
 EXPORT const char *obs_output_get_id(const obs_output_t *output);
 
-EXPORT float obs_output_get_congestion(obs_output_t *output);
-EXPORT int obs_output_get_connect_time_ms(obs_output_t *output);
-
-EXPORT bool obs_output_reconnecting(const obs_output_t *output);
-
 /** Pass a string of the last output error, for UI use */
 EXPORT void obs_output_set_last_error(obs_output_t *output, const char *message);
 EXPORT const char *obs_output_get_last_error(obs_output_t *output);
@@ -2124,21 +1948,12 @@ EXPORT const char *obs_output_get_last_error(obs_output_t *output);
 EXPORT const char *obs_output_get_supported_video_codecs(const obs_output_t *output);
 EXPORT const char *obs_output_get_supported_audio_codecs(const obs_output_t *output);
 
-EXPORT const char *obs_output_get_protocols(const obs_output_t *output);
-
-EXPORT bool obs_is_output_protocol_registered(const char *protocol);
-
-EXPORT bool obs_enum_output_protocols(size_t idx, char **protocol);
-
-EXPORT void obs_enum_output_types_with_protocol(const char *protocol, void *data,
-						bool (*enum_cb)(void *data, const char *id));
-
 EXPORT const char *obs_get_output_supported_video_codecs(const char *id);
 
 EXPORT const char *obs_get_output_supported_audio_codecs(const char *id);
 
 /* Add/remove packet-processing callbacks that are invoked in
- * send_interleaved(), before forwarding packets to the output service.
+ * send_interleaved(), before forwarding packets to the output.
  * This provides a mechanism to perform packet processing outside of
  * libobs, however any callback function registering with this API should keep
  * keep code to a minimum and understand it is running synchronously with the
@@ -2151,12 +1966,6 @@ EXPORT void obs_output_add_packet_callback(obs_output_t *output,
 EXPORT void obs_output_remove_packet_callback(obs_output_t *output,
 					      void (*packet_cb)(obs_output_t *output, struct encoder_packet *pkt,
 								struct encoder_packet_time *pkt_time, void *param),
-					      void *param);
-
-/* Sets a callback to be called when the output checks if it should attempt to reconnect.
- * If the callback returns false, the output will not attempt to reconnect. */
-EXPORT void obs_output_set_reconnect_callback(obs_output_t *output,
-					      bool (*reconnect_cb)(void *data, obs_output_t *output, int code),
 					      void *param);
 
 /* ------------------------------------------------------------------------- */
@@ -2217,10 +2026,11 @@ EXPORT enum obs_module_load_state obs_encoder_load_state(const char *id);
  * @param  id        Video encoder ID
  * @param  name      Name to assign to this context
  * @param  settings  Settings
+ * @param  reserved  Pass NULL
  * @return           The video encoder context, or NULL if failed or not found.
  */
 EXPORT obs_encoder_t *obs_video_encoder_create(const char *id, const char *name, obs_data_t *settings,
-					       obs_data_t *hotkey_data);
+					       obs_data_t *reserved);
 
 /**
  * Creates an audio encoder context
@@ -2229,10 +2039,11 @@ EXPORT obs_encoder_t *obs_video_encoder_create(const char *id, const char *name,
  * @param  name      Name to assign to this context
  * @param  settings  Settings
  * @param  mixer_idx Index of the mixer to use for this audio encoder
+ * @param  reserved  Pass NULL
  * @return           The video encoder context, or NULL if failed or not found.
  */
 EXPORT obs_encoder_t *obs_audio_encoder_create(const char *id, const char *name, obs_data_t *settings, size_t mixer_idx,
-					       obs_data_t *hotkey_data);
+					       obs_data_t *reserved);
 
 /**
  * Adds/releases a reference to an encoder.  When the last reference is
@@ -2454,92 +2265,6 @@ EXPORT uint64_t obs_encoder_get_pause_offset(const obs_encoder_t *encoder);
 EXPORT bool obs_encoder_set_group(obs_encoder_t *encoder, obs_encoder_group_t *group);
 EXPORT obs_encoder_group_t *obs_encoder_group_create();
 EXPORT void obs_encoder_group_destroy(obs_encoder_group_t *group);
-
-/* ------------------------------------------------------------------------- */
-/* Stream Services */
-
-EXPORT const char *obs_service_get_display_name(const char *id);
-
-/** Returns a pointer to the module which provides the service */
-EXPORT obs_module_t *obs_service_get_module(const char *id);
-
-/** Returns the load state of a service's module given the id */
-EXPORT enum obs_module_load_state obs_service_load_state(const char *id);
-
-EXPORT obs_service_t *obs_service_create(const char *id, const char *name, obs_data_t *settings,
-					 obs_data_t *hotkey_data);
-
-EXPORT obs_service_t *obs_service_create_private(const char *id, const char *name, obs_data_t *settings);
-
-/**
- * Adds/releases a reference to a service.  When the last reference is
- * released, the service is destroyed.
- */
-EXPORT void obs_service_release(obs_service_t *service);
-
-EXPORT void obs_weak_service_addref(obs_weak_service_t *weak);
-EXPORT void obs_weak_service_release(obs_weak_service_t *weak);
-
-EXPORT obs_service_t *obs_service_get_ref(obs_service_t *service);
-EXPORT obs_weak_service_t *obs_service_get_weak_service(obs_service_t *service);
-EXPORT obs_service_t *obs_weak_service_get_service(obs_weak_service_t *weak);
-
-EXPORT bool obs_weak_service_references_service(obs_weak_service_t *weak, obs_service_t *service);
-
-EXPORT const char *obs_service_get_name(const obs_service_t *service);
-
-/** Gets the default settings for a service */
-EXPORT obs_data_t *obs_service_defaults(const char *id);
-
-/** Returns the property list, if any.  Free with obs_properties_destroy */
-EXPORT obs_properties_t *obs_get_service_properties(const char *id);
-
-/**
- * Returns the property list of an existing service context, if any.  Free with
- * obs_properties_destroy
- */
-EXPORT obs_properties_t *obs_service_properties(const obs_service_t *service);
-
-/** Gets the service type */
-EXPORT const char *obs_service_get_type(const obs_service_t *service);
-
-/** Updates the settings of the service context */
-EXPORT void obs_service_update(obs_service_t *service, obs_data_t *settings);
-
-/** Returns the current settings for this service */
-EXPORT obs_data_t *obs_service_get_settings(const obs_service_t *service);
-
-/**
- * Applies service-specific video encoder settings.
- *
- * @param  video_encoder_settings  Video encoder settings.  Optional.
- * @param  audio_encoder_settings  Audio encoder settings.  Optional.
- */
-EXPORT void obs_service_apply_encoder_settings(obs_service_t *service, obs_data_t *video_encoder_settings,
-					       obs_data_t *audio_encoder_settings);
-
-EXPORT void *obs_service_get_type_data(obs_service_t *service);
-
-EXPORT const char *obs_service_get_id(const obs_service_t *service);
-
-EXPORT void obs_service_get_supported_resolutions(const obs_service_t *service,
-						  struct obs_service_resolution **resolutions, size_t *count);
-EXPORT void obs_service_get_max_fps(const obs_service_t *service, int *fps);
-
-EXPORT void obs_service_get_max_bitrate(const obs_service_t *service, int *video_bitrate, int *audio_bitrate);
-
-EXPORT const char **obs_service_get_supported_video_codecs(const obs_service_t *service);
-
-EXPORT const char **obs_service_get_supported_audio_codecs(const obs_service_t *service);
-
-/** Returns the protocol for this service context */
-EXPORT const char *obs_service_get_protocol(const obs_service_t *service);
-
-EXPORT const char *obs_service_get_preferred_output_type(const obs_service_t *service);
-
-EXPORT const char *obs_service_get_connect_info(const obs_service_t *service, uint32_t type);
-
-EXPORT bool obs_service_can_try_to_connect(const obs_service_t *service);
 
 /* ------------------------------------------------------------------------- */
 /* Source frame allocation functions */

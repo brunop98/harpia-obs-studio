@@ -19,7 +19,6 @@
 #include "util/platform.h"
 #include "util/util_uint64.h"
 #include "util/array-serializer.h"
-#include "graphics/math-extra.h"
 #include "obs.h"
 #include "obs-internal.h"
 #include "obs-av1.h"
@@ -27,32 +26,14 @@
 
 #define get_weak(output) ((obs_weak_output_t *)output->context.control)
 
-#define RECONNECT_RETRY_MAX_MSEC (15 * 60 * 1000)
-#define RECONNECT_RETRY_BASE_EXP 1.5f
-
 static inline bool active(const struct obs_output *output)
 {
 	return os_atomic_load_bool(&output->active);
 }
 
-static inline bool reconnecting(const struct obs_output *output)
-{
-	return os_atomic_load_bool(&output->reconnecting);
-}
-
 static inline bool stopping(const struct obs_output *output)
 {
 	return os_event_try(output->stopping_event) == EAGAIN;
-}
-
-static inline bool delay_active(const struct obs_output *output)
-{
-	return os_atomic_load_bool(&output->delay_active);
-}
-
-static inline bool delay_capturing(const struct obs_output *output)
-{
-	return os_atomic_load_bool(&output->delay_capturing);
 }
 
 static inline bool data_capture_ending(const struct obs_output *output)
@@ -99,20 +80,6 @@ static inline bool log_flag_audio(const struct obs_output *output, const char *f
 	bool ret = flag_audio(output);
 	if (!ret)
 		blog(LOG_WARNING, "Output '%s': Tried to use %s on a non-audio output", output->context.name,
-		     func_name);
-	return ret;
-}
-
-static inline bool flag_service(const struct obs_output *output)
-{
-	return (output->info.flags & OBS_OUTPUT_SERVICE) != 0;
-}
-
-static inline bool log_flag_service(const struct obs_output *output, const char *func_name)
-{
-	bool ret = flag_service(output);
-	if (!ret)
-		blog(LOG_WARNING, "Output '%s': Tried to use %s on a non-service output", output->context.name,
 		     func_name);
 	return ret;
 }
@@ -176,36 +143,31 @@ static const char *output_signals[] = {
 	"void stopping(ptr output)",
 	"void activate(ptr output)",
 	"void deactivate(ptr output)",
-	"void reconnect(ptr output)",
-	"void reconnect_success(ptr output)",
 	NULL,
 };
 
-static bool init_output_handlers(struct obs_output *output, const char *name, obs_data_t *settings,
-				 obs_data_t *hotkey_data)
+static bool init_output_handlers(struct obs_output *output, const char *name, obs_data_t *settings)
 {
-	if (!obs_context_data_init(&output->context, OBS_OBJ_TYPE_OUTPUT, settings, name, NULL, hotkey_data, false))
+	if (!obs_context_data_init(&output->context, OBS_OBJ_TYPE_OUTPUT, settings, name, NULL, false))
 		return false;
 
 	signal_handler_add_array(output->context.signals, output_signals);
 	return true;
 }
 
-obs_output_t *obs_output_create(const char *id, const char *name, obs_data_t *settings, obs_data_t *hotkey_data)
+obs_output_t *obs_output_create(const char *id, const char *name, obs_data_t *settings, obs_data_t *reserved)
 {
+	UNUSED_PARAMETER(reserved);
+
 	const struct obs_output_info *info = find_output(id);
 	struct obs_output *output;
-	int ret;
 
 	output = bzalloc(sizeof(struct obs_output));
 	pthread_mutex_init_value(&output->interleaved_mutex);
-	pthread_mutex_init_value(&output->delay_mutex);
 	pthread_mutex_init_value(&output->pause.mutex);
 	pthread_mutex_init_value(&output->pkt_callbacks_mutex);
 
 	if (pthread_mutex_init(&output->interleaved_mutex, NULL) != 0)
-		goto fail;
-	if (pthread_mutex_init(&output->delay_mutex, NULL) != 0)
 		goto fail;
 	if (pthread_mutex_init(&output->pause.mutex, NULL) != 0)
 		goto fail;
@@ -213,7 +175,7 @@ obs_output_t *obs_output_create(const char *id, const char *name, obs_data_t *se
 		goto fail;
 	if (os_event_init(&output->stopping_event, OS_EVENT_TYPE_MANUAL) != 0)
 		goto fail;
-	if (!init_output_handlers(output, name, settings, hotkey_data))
+	if (!init_output_handlers(output, name, settings))
 		goto fail;
 
 	os_event_signal(output->stopping_event);
@@ -233,13 +195,6 @@ obs_output_t *obs_output_create(const char *id, const char *name, obs_data_t *se
 	if (output->info.get_defaults)
 		output->info.get_defaults(output->context.settings);
 
-	ret = os_event_init(&output->reconnect_stop_event, OS_EVENT_TYPE_MANUAL);
-	if (ret < 0)
-		goto fail;
-
-	output->reconnect_retry_sec = 2;
-	output->reconnect_retry_max = 20;
-	output->reconnect_retry_exp = RECONNECT_RETRY_BASE_EXP + (rand_float(0) * 0.05f);
 	output->valid = true;
 
 	obs_context_init_control(&output->context, output, (obs_destroy_cb)obs_output_destroy);
@@ -274,6 +229,8 @@ static inline void clear_raw_audio_buffers(obs_output_t *output)
 	}
 }
 
+static void stop_output(obs_output_t *output, bool force, uint64_t ts);
+
 void obs_output_destroy(obs_output_t *output)
 {
 	if (output) {
@@ -282,14 +239,12 @@ void obs_output_destroy(obs_output_t *output)
 		blog(LOG_DEBUG, "output '%s' destroyed", output->context.name);
 
 		if (output->valid && active(output))
-			obs_output_actual_stop(output, true, 0);
+			stop_output(output, true, 0);
 
 		os_event_wait(output->stopping_event);
 		if (data_capture_ending(output))
 			pthread_join(output->end_data_capture_thread, NULL);
 
-		if (output->service)
-			output->service->output = NULL;
 		if (output->context.data)
 			output->info.destroy(output->context.data);
 
@@ -321,11 +276,8 @@ void obs_output_destroy(obs_output_t *output)
 		os_event_destroy(output->stopping_event);
 		pthread_mutex_destroy(&output->pause.mutex);
 		pthread_mutex_destroy(&output->interleaved_mutex);
-		pthread_mutex_destroy(&output->delay_mutex);
 		pthread_mutex_destroy(&output->pkt_callbacks_mutex);
-		os_event_destroy(output->reconnect_stop_event);
 		obs_context_data_free(&output->context);
-		deque_free(&output->delay_data);
 		if (output->owns_info_id)
 			bfree((void *)output->info.id);
 		if (output->last_error_message)
@@ -339,52 +291,25 @@ const char *obs_output_get_name(const obs_output_t *output)
 	return obs_output_valid(output, "obs_output_get_name") ? output->context.name : NULL;
 }
 
-bool obs_output_actual_start(obs_output_t *output)
+bool obs_output_start(obs_output_t *output)
 {
-	bool success = false;
+	if (!obs_output_valid(output, "obs_output_start") || !output->context.data)
+		return false;
 
 	os_event_wait(output->stopping_event);
-	output->stop_code = 0;
+	output->stop_code = OBS_OUTPUT_SUCCESS;
 	if (output->last_error_message) {
 		bfree(output->last_error_message);
 		output->last_error_message = NULL;
 	}
 
-	if (output->context.data)
-		success = output->info.start(output->context.data);
-
-	if (success) {
-		output->starting_drawn_count = obs->video.total_frames;
-		output->starting_lagged_count = obs->video.lagged_frames;
-	}
-
-	if (os_atomic_load_long(&output->delay_restart_refs))
-		os_atomic_dec_long(&output->delay_restart_refs);
-
-	return success;
-}
-
-bool obs_output_start(obs_output_t *output)
-{
-	if (!obs_output_valid(output, "obs_output_start"))
-		return false;
-	if (!output->context.data)
+	if (!output->info.start(output->context.data))
 		return false;
 
-	if (flag_service(output) &&
-	    !(obs_service_can_try_to_connect(output->service) && obs_service_initialize(output->service, output)))
-		return false;
-
-	if (output->delay_sec) {
-		return obs_output_delay_start(output);
-	} else {
-		if (obs_output_actual_start(output)) {
-			do_output_signal(output, "starting");
-			return true;
-		}
-
-		return false;
-	}
+	output->starting_drawn_count = obs->video.total_frames;
+	output->starting_lagged_count = obs->video.lagged_frames;
+	do_output_signal(output, "starting");
+	return true;
 }
 
 static inline bool data_active(struct obs_output *output)
@@ -431,20 +356,12 @@ static void log_frame_info(struct obs_output *output)
 		     "to rendering lag/stalls: %" PRIu32 " (%0.1f%%)",
 		     output->context.name, lagged, percentage_lagged);
 	if (total && dropped)
-		blog(LOG_INFO,
-		     "Output '%s': Number of dropped frames due "
-		     "to insufficient bandwidth/connection stalls: "
-		     "%d (%0.1f%%)",
-		     output->context.name, dropped, percentage_dropped);
+		blog(LOG_INFO, "Output '%s': Number of dropped frames: %d (%0.1f%%)", output->context.name, dropped,
+		     percentage_dropped);
 }
 
-static inline void signal_stop(struct obs_output *output);
-
-void obs_output_actual_stop(obs_output_t *output, bool force, uint64_t ts)
+static void stop_output(obs_output_t *output, bool force, uint64_t ts)
 {
-	bool call_stop = true;
-	bool was_reconnecting = false;
-
 	if (stopping(output) && !force)
 		return;
 
@@ -452,36 +369,8 @@ void obs_output_actual_stop(obs_output_t *output, bool force, uint64_t ts)
 
 	os_event_reset(output->stopping_event);
 
-	was_reconnecting = reconnecting(output) && !delay_active(output);
-	if (reconnecting(output)) {
-		os_event_signal(output->reconnect_stop_event);
-		if (output->reconnect_thread_active)
-			pthread_join(output->reconnect_thread, NULL);
-	}
-
-	if (force) {
-		if (delay_active(output)) {
-			call_stop = delay_capturing(output);
-			os_atomic_set_bool(&output->delay_active, false);
-			os_atomic_set_bool(&output->delay_capturing, false);
-			output->stop_code = OBS_OUTPUT_SUCCESS;
-			obs_output_end_data_capture(output);
-			os_event_signal(output->stopping_event);
-		} else {
-			call_stop = true;
-		}
-	} else {
-		call_stop = true;
-	}
-
-	if (output->context.data && call_stop) {
+	if (output->context.data)
 		output->info.stop(output->context.data, ts);
-
-	} else if (was_reconnecting) {
-		output->stop_code = OBS_OUTPUT_SUCCESS;
-		signal_stop(output);
-		os_event_signal(output->stopping_event);
-	}
 
 	da_clear(output->keyframe_group_tracking);
 }
@@ -490,21 +379,11 @@ void obs_output_stop(obs_output_t *output)
 {
 	if (!obs_output_valid(output, "obs_output_stop"))
 		return;
-	if (!output->context.data)
+	if (!output->context.data || !active(output) || stopping(output))
 		return;
-	if (!active(output) && !reconnecting(output))
-		return;
-	if (reconnecting(output)) {
-		obs_output_force_stop(output);
-		return;
-	}
 
-	if (flag_encoded(output) && output->active_delay_ns) {
-		obs_output_delay_stop(output);
-	} else if (!stopping(output)) {
-		do_output_signal(output, "stopping");
-		obs_output_actual_stop(output, false, os_gettime_ns());
-	}
+	do_output_signal(output, "stopping");
+	stop_output(output, false, os_gettime_ns());
 }
 
 void obs_output_force_stop(obs_output_t *output)
@@ -513,15 +392,15 @@ void obs_output_force_stop(obs_output_t *output)
 		return;
 
 	if (!stopping(output)) {
-		output->stop_code = 0;
+		output->stop_code = OBS_OUTPUT_SUCCESS;
 		do_output_signal(output, "stopping");
 	}
-	obs_output_actual_stop(output, true, 0);
+	stop_output(output, true, 0);
 }
 
 bool obs_output_active(const obs_output_t *output)
 {
-	return (output != NULL) ? (active(output) || reconnecting(output)) : false;
+	return output && active(output);
 }
 
 uint32_t obs_output_get_flags(const obs_output_t *output)
@@ -1085,42 +964,11 @@ obs_encoder_t *obs_output_get_audio_encoder(const obs_output_t *output, size_t i
 	return output->audio_encoders[idx];
 }
 
-void obs_output_set_service(obs_output_t *output, obs_service_t *service)
-{
-	if (!obs_output_valid(output, "obs_output_set_service"))
-		return;
-	if (!log_flag_service(output, __FUNCTION__) || active(output) || !service || service->active)
-		return;
-
-	if (service->output)
-		service->output->service = NULL;
-
-	output->service = service;
-	service->output = output;
-}
-
-obs_service_t *obs_output_get_service(const obs_output_t *output)
-{
-	return obs_output_valid(output, "obs_output_get_service") ? output->service : NULL;
-}
-
-void obs_output_set_reconnect_settings(obs_output_t *output, int retry_count, int retry_sec)
-{
-	if (!obs_output_valid(output, "obs_output_set_reconnect_settings"))
-		return;
-
-	output->reconnect_retry_max = retry_count;
-	output->reconnect_retry_sec = retry_sec;
-}
-
 uint64_t obs_output_get_total_bytes(const obs_output_t *output)
 {
 	if (!obs_output_valid(output, "obs_output_get_total_bytes"))
 		return 0;
 	if (!output->info.get_total_bytes)
-		return 0;
-
-	if (delay_active(output) && !delay_capturing(output))
 		return 0;
 
 	return output->info.get_total_bytes(output->context.data);
@@ -1296,9 +1144,6 @@ static bool can_begin_data_capture(const struct obs_output *output)
 		return false;
 
 	if (flag_audio(output) && !audio_valid(output))
-		return false;
-
-	if (flag_service(output) && !output->service)
 		return false;
 
 	return true;
@@ -1954,9 +1799,6 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 	if (packet->type == OBS_ENCODER_VIDEO && !output->received_video[packet->track_idx] && !packet->keyframe) {
 		discard_unused_audio_packets(output, packet->dts_usec);
 		pthread_mutex_unlock(&output->interleaved_mutex);
-
-		if (output->active_delay_ns)
-			obs_encoder_packet_release(packet);
 		return;
 	}
 
@@ -1970,10 +1812,7 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 
 	was_started = output->received_audio && received_video;
 
-	if (output->active_delay_ns)
-		out = *packet;
-	else
-		obs_encoder_packet_create_instance(&out, packet);
+	obs_encoder_packet_create_instance(&out, packet);
 
 	if (packet_time) {
 		output_packet_time = da_push_back_new(output->encoder_packet_times[packet->track_idx]);
@@ -2036,9 +1875,6 @@ static void default_encoded_callback(void *param, struct encoder_packet *packet,
 		if (packet->type == OBS_ENCODER_VIDEO)
 			output->total_frames++;
 	}
-
-	if (output->active_delay_ns)
-		obs_encoder_packet_release(packet);
 }
 
 static void default_raw_video_callback(void *param, struct video_data *frame)
@@ -2196,11 +2032,6 @@ static void reset_packet_data(obs_output_t *output)
 	free_packets(output);
 }
 
-static inline bool preserve_active(struct obs_output *output)
-{
-	return (output->delay_flags & OBS_OUTPUT_DELAY_PRESERVE) != 0;
-}
-
 static void hook_data_capture(struct obs_output *output)
 {
 	encoded_callback_t encoded_callback;
@@ -2214,19 +2045,6 @@ static void hook_data_capture(struct obs_output *output)
 
 		encoded_callback = (has_video && has_audio) ? interleave_packets : default_encoded_callback;
 
-		if (output->delay_sec) {
-			output->active_delay_ns = (uint64_t)output->delay_sec * 1000000000ULL;
-			output->delay_cur_flags = output->delay_flags;
-			output->delay_callback = encoded_callback;
-			encoded_callback = process_delay;
-			os_atomic_set_bool(&output->delay_active, true);
-
-			blog(LOG_INFO,
-			     "Output '%s': %" PRIu32 " second delay "
-			     "active, preserve on disconnect is %s",
-			     output->context.name, output->delay_sec, preserve_active(output) ? "on" : "off");
-		}
-
 		if (has_audio)
 			start_audio_encoders(output, encoded_callback);
 		if (has_video)
@@ -2238,27 +2056,6 @@ static void hook_data_capture(struct obs_output *output)
 		if (has_audio)
 			start_raw_audio(output);
 	}
-}
-
-static inline void signal_start(struct obs_output *output)
-{
-	do_output_signal(output, "start");
-}
-
-static inline void signal_reconnect(struct obs_output *output)
-{
-	struct calldata params;
-	uint8_t stack[128];
-
-	calldata_init_fixed(&params, stack, sizeof(stack));
-	calldata_set_int(&params, "timeout_sec", output->reconnect_retry_cur_msec / 1000);
-	calldata_set_ptr(&params, "output", output);
-	signal_handler_signal(output->context.signals, "reconnect", &params);
-}
-
-static inline void signal_reconnect_success(struct obs_output *output)
-{
-	do_output_signal(output, "reconnect_success");
 }
 
 static inline void signal_stop(struct obs_output *output)
@@ -2282,8 +2079,6 @@ bool obs_output_can_begin_data_capture(const obs_output_t *output, uint32_t flag
 	if (!obs_output_valid(output, "obs_output_can_begin_data_capture"))
 		return false;
 
-	if (delay_active(output))
-		return true;
 	if (active(output))
 		return false;
 
@@ -2360,32 +2155,12 @@ bool obs_output_initialize_encoders(obs_output_t *output, uint32_t flags)
 	if (!log_flag_encoded(output, __FUNCTION__, false))
 		return false;
 	if (active(output))
-		return delay_active(output);
+		return false;
 
 	if (flag_video(output) && !initialize_video_encoders(output))
 		return false;
 	if (flag_audio(output) && !initialize_audio_encoders(output))
 		return false;
-
-	return true;
-}
-
-static bool begin_delayed_capture(obs_output_t *output)
-{
-	if (delay_capturing(output))
-		return false;
-
-	pthread_mutex_lock(&output->interleaved_mutex);
-	reset_packet_data(output);
-	os_atomic_set_bool(&output->delay_capturing, true);
-	pthread_mutex_unlock(&output->interleaved_mutex);
-
-	if (reconnecting(output)) {
-		signal_reconnect_success(output);
-		os_atomic_set_bool(&output->reconnecting, false);
-	} else {
-		signal_start(output);
-	}
 
 	return true;
 }
@@ -2478,8 +2253,6 @@ bool obs_output_begin_data_capture(obs_output_t *output, uint32_t flags)
 	if (!obs_output_valid(output, "obs_output_begin_data_capture"))
 		return false;
 
-	if (delay_active(output))
-		return begin_delayed_capture(output);
 	if (active(output))
 		return false;
 
@@ -2499,22 +2272,9 @@ bool obs_output_begin_data_capture(obs_output_t *output, uint32_t flags)
 
 	calculate_batch_size(output);
 
-	if (flag_service(output))
-		obs_service_activate(output->service);
-
 	do_output_signal(output, "activate");
 	os_atomic_set_bool(&output->active, true);
-
-	if (reconnecting(output)) {
-		signal_reconnect_success(output);
-		os_atomic_set_bool(&output->reconnecting, false);
-
-	} else if (delay_active(output)) {
-		do_output_signal(output, "starting");
-
-	} else {
-		signal_start(output);
-	}
+	do_output_signal(output, "start");
 
 	return true;
 }
@@ -2558,10 +2318,7 @@ static void *end_data_capture_thread(void *data)
 	bool has_audio = flag_audio(output);
 
 	if (flag_encoded(output)) {
-		if (output->active_delay_ns)
-			encoded_callback = process_delay;
-		else
-			encoded_callback = (has_video && has_audio) ? interleave_packets : default_encoded_callback;
+		encoded_callback = (has_video && has_audio) ? interleave_packets : default_encoded_callback;
 
 		if (has_video)
 			stop_video_encoders(output, encoded_callback);
@@ -2574,12 +2331,6 @@ static void *end_data_capture_thread(void *data)
 			stop_raw_audio(output);
 	}
 
-	if (flag_service(output))
-		obs_service_deactivate(output->service, false);
-
-	if (output->active_delay_ns)
-		obs_output_cleanup_delay(output);
-
 	do_output_signal(output, "deactivate");
 	os_atomic_set_bool(&output->active, false);
 	os_event_signal(output->stopping_event);
@@ -2588,7 +2339,7 @@ static void *end_data_capture_thread(void *data)
 	return NULL;
 }
 
-static void obs_output_end_data_capture_internal(obs_output_t *output, bool signal)
+void obs_output_end_data_capture(obs_output_t *output)
 {
 	int ret;
 
@@ -2596,23 +2347,10 @@ static void obs_output_end_data_capture_internal(obs_output_t *output, bool sign
 		return;
 
 	if (!active(output) || !data_active(output)) {
-		if (signal) {
-			signal_stop(output);
-			output->stop_code = OBS_OUTPUT_SUCCESS;
-			os_event_signal(output->stopping_event);
-		}
+		signal_stop(output);
+		output->stop_code = OBS_OUTPUT_SUCCESS;
+		os_event_signal(output->stopping_event);
 		return;
-	}
-
-	if (delay_active(output)) {
-		os_atomic_set_bool(&output->delay_capturing, false);
-
-		if (!os_atomic_load_long(&output->delay_restart_refs)) {
-			os_atomic_set_bool(&output->delay_active, false);
-		} else {
-			os_event_signal(output->stopping_event);
-			return;
-		}
 	}
 
 	os_atomic_set_bool(&output->data_active, false);
@@ -2633,103 +2371,8 @@ static void obs_output_end_data_capture_internal(obs_output_t *output, bool sign
 		end_data_capture_thread(output);
 	}
 
-	if (signal) {
-		signal_stop(output);
-		output->stop_code = OBS_OUTPUT_SUCCESS;
-	}
-}
-
-void obs_output_end_data_capture(obs_output_t *output)
-{
-	obs_output_end_data_capture_internal(output, true);
-}
-
-static void *reconnect_thread(void *param)
-{
-	struct obs_output *output = param;
-
-	output->reconnect_thread_active = true;
-
-	if (os_event_timedwait(output->reconnect_stop_event, output->reconnect_retry_cur_msec) == ETIMEDOUT)
-		obs_output_actual_start(output);
-
-	if (os_event_try(output->reconnect_stop_event) == EAGAIN)
-		pthread_detach(output->reconnect_thread);
-	else
-		os_atomic_set_bool(&output->reconnecting, false);
-
-	output->reconnect_thread_active = false;
-	return NULL;
-}
-
-static void output_reconnect(struct obs_output *output)
-{
-	int ret;
-
-	if (reconnecting(output) && os_event_try(output->reconnect_stop_event) != EAGAIN) {
-		os_atomic_set_bool(&output->reconnecting, false);
-		return;
-	}
-
-	if (!reconnecting(output)) {
-		output->reconnect_retry_cur_msec = output->reconnect_retry_sec * 1000;
-		output->reconnect_retries = 0;
-	}
-
-	if (output->reconnect_retries >= output->reconnect_retry_max) {
-		output->stop_code = OBS_OUTPUT_DISCONNECTED;
-		os_atomic_set_bool(&output->reconnecting, false);
-		if (delay_active(output))
-			os_atomic_set_bool(&output->delay_active, false);
-		obs_output_end_data_capture(output);
-		return;
-	}
-
-	if (!reconnecting(output)) {
-		os_atomic_set_bool(&output->reconnecting, true);
-		os_event_reset(output->reconnect_stop_event);
-	}
-
-	if (output->reconnect_retries) {
-		output->reconnect_retry_cur_msec =
-			(uint32_t)(output->reconnect_retry_cur_msec * output->reconnect_retry_exp);
-		if (output->reconnect_retry_cur_msec > RECONNECT_RETRY_MAX_MSEC) {
-			output->reconnect_retry_cur_msec = RECONNECT_RETRY_MAX_MSEC;
-		}
-	}
-
-	output->reconnect_retries++;
-
-	output->stop_code = OBS_OUTPUT_DISCONNECTED;
-	ret = pthread_create(&output->reconnect_thread, NULL, &reconnect_thread, output);
-	if (ret < 0) {
-		blog(LOG_WARNING, "Failed to create reconnect thread");
-		os_atomic_set_bool(&output->reconnecting, false);
-	} else {
-		blog(LOG_INFO, "Output '%s': Reconnecting in %.02f seconds..", output->context.name,
-		     (float)(output->reconnect_retry_cur_msec / 1000.0));
-
-		signal_reconnect(output);
-	}
-}
-
-static inline bool check_reconnect_cb(obs_output_t *output, int code)
-{
-	if (!output->reconnect_callback.reconnect_cb)
-		return true;
-
-	return output->reconnect_callback.reconnect_cb(output->reconnect_callback.param, output, code);
-}
-
-static inline bool can_reconnect(obs_output_t *output, int code)
-{
-	bool reconnect_active = output->reconnect_retry_max != 0;
-
-	if (reconnect_active && !check_reconnect_cb(output, code))
-		return false;
-
-	return (reconnecting(output) && code != OBS_OUTPUT_SUCCESS) ||
-	       (reconnect_active && code == OBS_OUTPUT_DISCONNECTED);
+	signal_stop(output);
+	output->stop_code = OBS_OUTPUT_SUCCESS;
 }
 
 void obs_output_signal_stop(obs_output_t *output, int code)
@@ -2738,19 +2381,7 @@ void obs_output_signal_stop(obs_output_t *output, int code)
 		return;
 
 	output->stop_code = code;
-
-	if (can_reconnect(output, code)) {
-		if (delay_active(output))
-			os_atomic_inc_long(&output->delay_restart_refs);
-		obs_output_end_data_capture_internal(output, false);
-		output_reconnect(output);
-	} else {
-		if (delay_active(output))
-			os_atomic_set_bool(&output->delay_active, false);
-		if (reconnecting(output))
-			os_atomic_set_bool(&output->reconnecting, false);
-		obs_output_end_data_capture(output);
-	}
+	obs_output_end_data_capture(output);
 }
 
 void obs_output_release(obs_output_t *output)
@@ -2829,32 +2460,6 @@ const char *obs_output_get_id(const obs_output_t *output)
 	return obs_output_valid(output, "obs_output_get_id") ? output->info.id : NULL;
 }
 
-float obs_output_get_congestion(obs_output_t *output)
-{
-	if (!obs_output_valid(output, "obs_output_get_congestion"))
-		return 0;
-
-	if (output->info.get_congestion) {
-		float val = output->info.get_congestion(output->context.data);
-		if (val < 0.0f)
-			val = 0.0f;
-		else if (val > 1.0f)
-			val = 1.0f;
-		return val;
-	}
-	return 0;
-}
-
-int obs_output_get_connect_time_ms(obs_output_t *output)
-{
-	if (!obs_output_valid(output, "obs_output_get_connect_time_ms"))
-		return -1;
-
-	if (output->info.get_connect_time_ms)
-		return output->info.get_connect_time_ms(output->context.data);
-	return -1;
-}
-
 const char *obs_output_get_last_error(obs_output_t *output)
 {
 	if (!obs_output_valid(output, "obs_output_get_last_error"))
@@ -2895,14 +2500,6 @@ void obs_output_set_last_error(obs_output_t *output, const char *message)
 		output->last_error_message = NULL;
 }
 
-bool obs_output_reconnecting(const obs_output_t *output)
-{
-	if (!obs_output_valid(output, "obs_output_reconnecting"))
-		return false;
-
-	return reconnecting(output);
-}
-
 const char *obs_output_get_supported_video_codecs(const obs_output_t *output)
 {
 	return obs_output_valid(output, __FUNCTION__) ? output->info.encoded_video_codecs : NULL;
@@ -2911,37 +2508,6 @@ const char *obs_output_get_supported_video_codecs(const obs_output_t *output)
 const char *obs_output_get_supported_audio_codecs(const obs_output_t *output)
 {
 	return obs_output_valid(output, __FUNCTION__) ? output->info.encoded_audio_codecs : NULL;
-}
-
-const char *obs_output_get_protocols(const obs_output_t *output)
-{
-	if (!obs_output_valid(output, "obs_output_get_protocols"))
-		return NULL;
-
-	return flag_service(output) ? output->info.protocols : NULL;
-}
-
-void obs_enum_output_types_with_protocol(const char *protocol, void *data, bool (*enum_cb)(void *data, const char *id))
-{
-	if (!obs_is_output_protocol_registered(protocol))
-		return;
-
-	size_t protocol_len = strlen(protocol);
-	for (size_t i = 0; i < obs->output_types.num; i++) {
-		if (!(obs->output_types.array[i].flags & OBS_OUTPUT_SERVICE))
-			continue;
-
-		const char *substr = obs->output_types.array[i].protocols;
-		while (substr && substr[0] != '\0') {
-			const char *next = strchr(substr, ';');
-			size_t len = next ? (size_t)(next - substr) : strlen(substr);
-			if (protocol_len == len && strncmp(substr, protocol, len) == 0) {
-				if (!enum_cb(data, obs->output_types.array[i].id))
-					return;
-			}
-			substr = next ? next + 1 : NULL;
-		}
-	}
 }
 
 const char *obs_get_output_supported_video_codecs(const char *id)
@@ -2978,16 +2544,4 @@ void obs_output_remove_packet_callback(obs_output_t *output,
 	pthread_mutex_lock(&output->pkt_callbacks_mutex);
 	da_erase_item(output->pkt_callbacks, &data);
 	pthread_mutex_unlock(&output->pkt_callbacks_mutex);
-}
-
-void obs_output_set_reconnect_callback(obs_output_t *output,
-				       bool (*reconnect_cb)(void *data, obs_output_t *output, int code), void *param)
-{
-	if (!reconnect_cb) {
-		output->reconnect_callback.reconnect_cb = NULL;
-		output->reconnect_callback.param = NULL;
-	} else {
-		output->reconnect_callback.reconnect_cb = reconnect_cb;
-		output->reconnect_callback.param = param;
-	}
 }

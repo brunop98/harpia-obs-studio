@@ -1,7 +1,5 @@
 find_package(LibUUID REQUIRED)
 find_package(X11 REQUIRED)
-find_package(X11_XCB REQUIRED)
-find_package(XCB REQUIRED XCB OPTIONAL_COMPONENTS XINPUT)
 find_package(Gio)
 find_package(Sysinfo REQUIRED)
 
@@ -42,13 +40,11 @@ target_compile_definitions(
 target_link_libraries(
   libobs
   PRIVATE
-    X11::XCB
-    XCB::XCB
+    X11::X11
     LibUUID::LibUUID
     Sysinfo::Sysinfo
     ${CMAKE_DL_LIBS}
     $<$<NOT:$<BOOL:${HAVE_MATH_IN_STD_LIB}>>:m>
-    $<$<TARGET_EXISTS:XCB::XINPUT>:XCB::XINPUT>
 )
 
 if(ENABLE_PULSEAUDIO)
@@ -74,17 +70,6 @@ endif()
 if(TARGET gio::gio)
   target_sources(libobs PRIVATE util/platform-nix-dbus.c util/platform-nix-portal.c)
   target_link_libraries(libobs PRIVATE gio::gio)
-endif()
-
-if(ENABLE_WAYLAND)
-  find_package(Wayland REQUIRED Client)
-  find_package(Xkbcommon REQUIRED)
-
-  target_sources(libobs PRIVATE obs-nix-wayland.c)
-  target_link_libraries(libobs PRIVATE Wayland::Client xkbcommon::xkbcommon)
-  target_enable_feature(libobs "Wayland compositor support (FreeBSD)")
-else()
-  target_disable_feature(libobs "Wayland compositor support (FreebSD)")
 endif()
 
 set_target_properties(libobs PROPERTIES OUTPUT_NAME obs)

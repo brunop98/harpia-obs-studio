@@ -12,7 +12,6 @@ find_package(Threads REQUIRED)
 
 find_package(FFmpeg 6.1 REQUIRED avformat avutil swscale swresample OPTIONAL_COMPONENTS avcodec)
 
-find_package(ZLIB REQUIRED)
 find_package(Uthash REQUIRED)
 
 find_package(jansson REQUIRED)
@@ -43,27 +42,19 @@ target_sources(
     obs-encoder.c
     obs-encoder.h
     obs-ffmpeg-compat.h
-    obs-hotkey-name-map.c
-    obs-hotkey.c
-    obs-hotkey.h
-    obs-hotkeys.h
     obs-interaction.h
     obs-internal.h
     obs-module.c
     obs-module.h
     obs-nal.c
     obs-nal.h
-    obs-output-delay.c
     obs-output.c
     obs-output.h
     obs-properties.c
     obs-properties.h
     obs-scene.c
     obs-scene.h
-    obs-service.c
-    obs-service.h
     obs-source-deinterlace.c
-    obs-source-transition.c
     obs-source.c
     obs-source.h
     obs-video-gpu-encode.c
@@ -85,8 +76,6 @@ target_sources(
     util/bitstream.h
     util/bmem.c
     util/bmem.h
-    util/buffered-file-serializer.c
-    util/buffered-file-serializer.h
     util/c99defs.h
     util/cf-lexer.c
     util/cf-lexer.h
@@ -94,15 +83,10 @@ target_sources(
     util/cf-parser.h
     util/config-file.c
     util/config-file.h
-    util/crc32.c
-    util/crc32.h
-    util/curl/curl-helper.h
     util/darray.h
     util/deque.h
     util/dstr.c
     util/dstr.h
-    util/file-serializer.c
-    util/file-serializer.h
     util/lexer.c
     util/lexer.h
     util/pipe.c
@@ -154,8 +138,6 @@ target_sources(
     media-io/format-conversion.h
     media-io/frame-rate.h
     media-io/media-io-defs.h
-    media-io/media-remux.c
-    media-io/media-remux.h
     media-io/video-fourcc.c
     media-io/video-frame.c
     media-io/video-frame.h
@@ -171,24 +153,17 @@ target_sources(
   PRIVATE
     graphics/axisang.c
     graphics/axisang.h
-    graphics/bounds.c
-    graphics/bounds.h
     graphics/device-exports.h
     graphics/effect-parser.c
     graphics/effect-parser.h
     graphics/effect.c
     graphics/effect.h
-    graphics/graphics-ffmpeg.c
     graphics/graphics-imports.c
     graphics/graphics-internal.h
     graphics/graphics.c
     graphics/graphics.h
     graphics/half.h
-    graphics/image-file.c
-    graphics/image-file.h
     graphics/input.h
-    graphics/libnsgif/libnsgif.c
-    graphics/libnsgif/libnsgif.h
     graphics/math-defs.h
     graphics/math-extra.c
     graphics/math-extra.h
@@ -244,7 +219,6 @@ target_link_libraries(
     FFmpeg::swresample
     jansson::jansson
     Uthash::Uthash
-    ZLIB::ZLIB
   PUBLIC SIMDe::SIMDe Threads::Threads
 )
 
@@ -272,13 +246,10 @@ set(
   callback/proc.h
   callback/signal.h
   graphics/axisang.h
-  graphics/bounds.h
   graphics/effect-parser.h
   graphics/effect.h
   graphics/graphics.h
-  graphics/image-file.h
   graphics/input.h
-  graphics/libnsgif/libnsgif.h
   graphics/math-defs.h
   graphics/math-extra.h
   graphics/matrix3.h
@@ -296,7 +267,6 @@ set(
   media-io/format-conversion.h
   media-io/frame-rate.h
   media-io/media-io-defs.h
-  media-io/media-remux.h
   media-io/video-frame.h
   media-io/video-io.h
   media-io/video-scaler.h
@@ -306,15 +276,12 @@ set(
   obs-data.h
   obs-defs.h
   obs-encoder.h
-  obs-hotkey.h
-  obs-hotkeys.h
   obs-interaction.h
   obs-module.h
   obs-nal.h
   obs-nix-platform.h
   obs-output.h
   obs-properties.h
-  obs-service.h
   obs-source.h
   obs.h
   obs.hpp
@@ -326,12 +293,10 @@ set(
   util/cf-lexer.h
   util/cf-parser.h
   util/config-file.h
-  util/crc32.h
   util/darray.h
   util/deque.h
   util/dstr.h
   util/dstr.hpp
-  util/file-serializer.h
   util/lexer.h
   util/pipe.h
   util/platform.h

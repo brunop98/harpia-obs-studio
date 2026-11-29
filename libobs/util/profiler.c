@@ -8,8 +8,6 @@
 
 #include <math.h>
 
-#include <zlib.h>
-
 //#define TRACK_OVERHEAD
 
 struct profiler_snapshot {
@@ -922,98 +920,6 @@ void profile_snapshot_free(profiler_snapshot_t *snap)
 
 	da_free(snap->roots);
 	bfree(snap);
-}
-
-typedef void (*dump_csv_func)(void *data, struct dstr *buffer);
-static void entry_dump_csv(struct dstr *buffer, const profiler_snapshot_entry_t *parent,
-			   const profiler_snapshot_entry_t *entry, dump_csv_func func, void *data)
-{
-	const char *parent_name = parent ? parent->name : NULL;
-
-	for (size_t i = 0; i < entry->times.num; i++) {
-		dstr_printf(buffer,
-			    "%p,%p,%p,%p,%s,0,"
-			    "%" PRIu64 ",%" PRIu64 "\n",
-			    entry, parent, entry->name, parent_name, entry->name, entry->times.array[i].time_delta,
-			    entry->times.array[i].count);
-		func(data, buffer);
-	}
-
-	for (size_t i = 0; i < entry->times_between_calls.num; i++) {
-		dstr_printf(buffer,
-			    "%p,%p,%p,%p,%s,"
-			    "%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
-			    entry, parent, entry->name, parent_name, entry->name, entry->expected_time_between_calls,
-			    entry->times_between_calls.array[i].time_delta, entry->times_between_calls.array[i].count);
-		func(data, buffer);
-	}
-
-	for (size_t i = 0; i < entry->children.num; i++)
-		entry_dump_csv(buffer, entry, &entry->children.array[i], func, data);
-}
-
-static void profiler_snapshot_dump(const profiler_snapshot_t *snap, dump_csv_func func, void *data)
-{
-	struct dstr buffer = {0};
-
-	dstr_init_copy(&buffer, "id,parent_id,name_id,parent_name_id,name,"
-				"time_between_calls,time_delta_µs,count\n");
-	func(data, &buffer);
-
-	for (size_t i = 0; i < snap->roots.num; i++)
-		entry_dump_csv(&buffer, NULL, &snap->roots.array[i], func, data);
-
-	dstr_free(&buffer);
-}
-
-static void dump_csv_fwrite(void *data, struct dstr *buffer)
-{
-	fwrite(buffer->array, 1, buffer->len, data);
-}
-
-bool profiler_snapshot_dump_csv(const profiler_snapshot_t *snap, const char *filename)
-{
-	FILE *f = os_fopen(filename, "wb+");
-	if (!f)
-		return false;
-
-	profiler_snapshot_dump(snap, dump_csv_fwrite, f);
-
-	fclose(f);
-	return true;
-}
-
-static void dump_csv_gzwrite(void *data, struct dstr *buffer)
-{
-	gzwrite(data, buffer->array, (unsigned)buffer->len);
-}
-
-bool profiler_snapshot_dump_csv_gz(const profiler_snapshot_t *snap, const char *filename)
-{
-	gzFile gz;
-#ifdef _WIN32
-	wchar_t *filename_w = NULL;
-
-	os_utf8_to_wcs_ptr(filename, 0, &filename_w);
-	if (!filename_w)
-		return false;
-
-	gz = gzopen_w(filename_w, "wb");
-	bfree(filename_w);
-#else
-	gz = gzopen(filename, "wb");
-#endif
-	if (!gz)
-		return false;
-
-	profiler_snapshot_dump(snap, dump_csv_gzwrite, gz);
-
-#ifdef _WIN32
-	gzclose_w(gz);
-#else
-	gzclose(gz);
-#endif
-	return true;
 }
 
 size_t profiler_snapshot_num_roots(profiler_snapshot_t *snap)

@@ -9,12 +9,10 @@ target_sources(
   obsglad
   PRIVATE
     src/glad.c
-    $<$<PLATFORM_ID:Windows>:src/glad_wgl.c>
     $<$<TARGET_EXISTS:OpenGL::EGL>:src/glad_egl.c>
     $<$<TARGET_EXISTS:OpenGL::EGL>:include/EGL/eglplatform.h>
   PUBLIC
     include/glad/glad.h
-    "$<$<PLATFORM_ID:Windows>:${CMAKE_CURRENT_SOURCE_DIR}/include/glad/glad_wgl.h>"
     "$<$<TARGET_EXISTS:OpenGL::EGL>:${CMAKE_CURRENT_SOURCE_DIR}/include/glad/glad_egl.h>"
 )
 

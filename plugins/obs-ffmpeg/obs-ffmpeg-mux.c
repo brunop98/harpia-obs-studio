@@ -15,7 +15,14 @@
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
 ******************************************************************************/
 #include "ffmpeg-mux/ffmpeg-mux.h"
-#include "obs-ffmpeg-mux.h"
+
+#include <obs-module.h>
+#include <util/darray.h>
+#include <util/dstr.h>
+#include <util/pipe.h>
+#include <util/platform.h>
+#include <util/threading.h>
+
 #include "obs-ffmpeg-formats.h"
 
 #ifdef _WIN32
@@ -23,6 +30,34 @@
 #endif
 
 #include <libavformat/avformat.h>
+
+typedef DARRAY(struct encoder_packet) mux_packets_t;
+
+struct ffmpeg_muxer {
+	obs_output_t *output;
+	os_process_pipe_t *pipe;
+	int64_t stop_ts;
+	uint64_t total_bytes;
+	bool sent_headers;
+	volatile bool active;
+	volatile bool capturing;
+	volatile bool stopping;
+	struct dstr path;
+
+	bool split_file;
+	bool allow_overwrite;
+	int64_t cur_size;
+	int64_t cur_time;
+	int64_t max_size;
+	int64_t max_time;
+	mux_packets_t mux_packets;
+	bool found_video;
+	bool found_audio[MAX_AUDIO_MIXES];
+	int64_t video_pts_offset;
+	int64_t audio_dts_offsets[MAX_AUDIO_MIXES];
+	bool split_file_ready;
+	volatile bool manual_split;
+};
 
 #define do_log(level, format, ...) \
 	blog(level, "[ffmpeg muxer: '%s'] " format, obs_output_get_name(stream->output), ##__VA_ARGS__)
@@ -36,40 +71,16 @@ static const char *ffmpeg_mux_getname(void *type)
 	return obs_module_text("FFmpegMuxer");
 }
 
-static inline void replay_buffer_clear(struct ffmpeg_muxer *stream)
-{
-	while (stream->packets.size > 0) {
-		struct encoder_packet pkt;
-		deque_pop_front(&stream->packets, &pkt, sizeof(pkt));
-		obs_encoder_packet_release(&pkt);
-	}
-
-	deque_free(&stream->packets);
-	stream->cur_size = 0;
-	stream->cur_time = 0;
-	stream->max_size = 0;
-	stream->max_time = 0;
-	stream->save_ts = 0;
-	stream->keyframes = 0;
-}
-
 static void ffmpeg_mux_destroy(void *data)
 {
 	struct ffmpeg_muxer *stream = data;
 
-	replay_buffer_clear(stream);
-	if (stream->mux_thread_joinable)
-		pthread_join(stream->mux_thread, NULL);
 	for (size_t i = 0; i < stream->mux_packets.num; i++)
 		obs_encoder_packet_release(&stream->mux_packets.array[i]);
 	da_free(stream->mux_packets);
-	deque_free(&stream->packets);
 
 	os_process_pipe_destroy(stream->pipe);
 	dstr_free(&stream->path);
-	dstr_free(&stream->printable_path);
-	dstr_free(&stream->stream_key);
-	dstr_free(&stream->muxer_settings);
 	bfree(stream);
 }
 
@@ -88,9 +99,6 @@ static void *ffmpeg_mux_create(obs_data_t *settings, obs_output_t *output)
 {
 	struct ffmpeg_muxer *stream = bzalloc(sizeof(*stream));
 	stream->output = output;
-
-	if (obs_output_get_flags(output) & OBS_OUTPUT_SERVICE)
-		stream->is_network = true;
 
 	signal_handler_t *sh = obs_output_get_signal_handler(output);
 	signal_handler_add(sh, "void file_changed(string next_file)");
@@ -113,12 +121,12 @@ static inline bool capturing(struct ffmpeg_muxer *stream)
 	return os_atomic_load_bool(&stream->capturing);
 }
 
-bool stopping(struct ffmpeg_muxer *stream)
+static inline bool stopping(struct ffmpeg_muxer *stream)
 {
 	return os_atomic_load_bool(&stream->stopping);
 }
 
-bool active(struct ffmpeg_muxer *stream)
+static inline bool active(struct ffmpeg_muxer *stream)
 {
 	return os_atomic_load_bool(&stream->active);
 }
@@ -233,27 +241,13 @@ static void log_muxer_params(struct ffmpeg_muxer *stream, const char *settings)
 	av_dict_free(&dict);
 }
 
-static void add_stream_key(os_process_args_t *args, struct ffmpeg_muxer *stream)
-{
-	os_process_args_add_arg(args, dstr_is_empty(&stream->stream_key) ? "" : stream->stream_key.array);
-}
-
 static void add_muxer_params(os_process_args_t *args, struct ffmpeg_muxer *stream)
 {
-	struct dstr mux = {0};
-
-	if (dstr_is_empty(&stream->muxer_settings)) {
-		obs_data_t *settings = obs_output_get_settings(stream->output);
-		dstr_copy(&mux, obs_data_get_string(settings, "muxer_settings"));
-		obs_data_release(settings);
-	} else {
-		dstr_copy(&mux, stream->muxer_settings.array);
-	}
-
-	log_muxer_params(stream, mux.array);
-	os_process_args_add_arg(args, mux.array ? mux.array : "");
-
-	dstr_free(&mux);
+	obs_data_t *settings = obs_output_get_settings(stream->output);
+	const char *mux = obs_data_get_string(settings, "muxer_settings");
+	log_muxer_params(stream, mux);
+	os_process_args_add_arg(args, mux);
+	obs_data_release(settings);
 }
 
 static void build_command_line(struct ffmpeg_muxer *stream, os_process_args_t **args, const char *path)
@@ -291,11 +285,10 @@ static void build_command_line(struct ffmpeg_muxer *stream, os_process_args_t **
 		}
 	}
 
-	add_stream_key(*args, stream);
 	add_muxer_params(*args, stream);
 }
 
-void start_pipe(struct ffmpeg_muxer *stream, const char *path)
+static void start_pipe(struct ffmpeg_muxer *stream, const char *path)
 {
 	os_process_args_t *args = NULL;
 	build_command_line(stream, &args, path);
@@ -303,7 +296,7 @@ void start_pipe(struct ffmpeg_muxer *stream, const char *path)
 	os_process_args_destroy(args);
 }
 
-static void set_file_not_readable_error(struct ffmpeg_muxer *stream, obs_data_t *settings, const char *path)
+static void set_file_not_readable_error(struct ffmpeg_muxer *stream, const char *path)
 {
 	struct dstr error_message;
 	dstr_init_copy(&error_message, obs_module_text("UnableToWritePath"));
@@ -319,7 +312,6 @@ static void set_file_not_readable_error(struct ffmpeg_muxer *stream, obs_data_t 
 	dstr_replace(&error_message, "%1", path);
 	obs_output_set_last_error(stream->output, error_message.array);
 	dstr_free(&error_message);
-	obs_data_release(settings);
 }
 
 inline static void ts_offset_clear(struct ffmpeg_muxer *stream)
@@ -355,65 +347,32 @@ inline static void ts_offset_update(struct ffmpeg_muxer *stream, struct encoder_
 	stream->found_audio[packet->track_idx] = true;
 }
 
-static inline void update_encoder_settings(struct ffmpeg_muxer *stream, const char *path)
-{
-	obs_encoder_t *vencoder = obs_output_get_video_encoder(stream->output);
-	const char *ext = strrchr(path, '.');
-
-	/* if using m3u8, repeat headers */
-	if (ext && strcmp(ext, ".m3u8") == 0) {
-		obs_data_t *settings = obs_encoder_get_settings(vencoder);
-		obs_data_set_bool(settings, "repeat_headers", true);
-		obs_encoder_update(vencoder, settings);
-		obs_data_release(settings);
-	}
-}
-
 static inline bool ffmpeg_mux_start_internal(struct ffmpeg_muxer *stream, obs_data_t *settings)
 {
 	const char *path = obs_data_get_string(settings, "path");
-
-	update_encoder_settings(stream, path);
 
 	if (!obs_output_can_begin_data_capture(stream->output, 0))
 		return false;
 	if (!obs_output_initialize_encoders(stream->output, 0))
 		return false;
 
-	if (stream->is_network) {
-		obs_service_t *service;
-		service = obs_output_get_service(stream->output);
-		if (!service)
-			return false;
-		path = obs_service_get_connect_info(service, OBS_SERVICE_CONNECT_INFO_SERVER_URL);
-		stream->split_file = false;
-	} else {
-
-		stream->max_time = obs_data_get_int(settings, "max_time_sec") * 1000000LL;
-		stream->max_size = obs_data_get_int(settings, "max_size_mb") * (1024 * 1024);
-		stream->split_file = obs_data_get_bool(settings, "split_file");
-		stream->allow_overwrite = obs_data_get_bool(settings, "allow_overwrite");
-		stream->cur_size = 0;
-		stream->sent_headers = false;
-	}
+	stream->max_time = obs_data_get_int(settings, "max_time_sec") * 1000000LL;
+	stream->max_size = obs_data_get_int(settings, "max_size_mb") * (1024 * 1024);
+	stream->split_file = obs_data_get_bool(settings, "split_file");
+	stream->allow_overwrite = obs_data_get_bool(settings, "allow_overwrite");
+	stream->cur_size = 0;
+	stream->sent_headers = false;
 
 	ts_offset_clear(stream);
 
-	if (!stream->is_network) {
-		/* ensure output path is writable to avoid generic error
-		 * message.
-		 *
-		 * TODO: remove once ffmpeg-mux is refactored to pass
-		 * errors back */
-		FILE *test_file = os_fopen(path, "wb");
-		if (!test_file) {
-			set_file_not_readable_error(stream, settings, path);
-			return false;
-		}
-
-		fclose(test_file);
-		os_unlink(path);
+	/* Check that the path is writable before spawning the mux helper. */
+	FILE *test_file = os_fopen(path, "wb");
+	if (!test_file) {
+		set_file_not_readable_error(stream, path);
+		return false;
 	}
+	fclose(test_file);
+	os_unlink(path);
 
 	start_pipe(stream, path);
 
@@ -445,7 +404,7 @@ static bool ffmpeg_mux_start(void *data)
 	return success;
 }
 
-int deactivate(struct ffmpeg_muxer *stream, int code)
+static int deactivate(struct ffmpeg_muxer *stream, int code)
 {
 	int ret = -1;
 
@@ -456,8 +415,7 @@ int deactivate(struct ffmpeg_muxer *stream, int code)
 		os_atomic_set_bool(&stream->active, false);
 		os_atomic_set_bool(&stream->sent_headers, false);
 
-		info("Output of file '%s' stopped",
-		     dstr_is_empty(&stream->printable_path) ? stream->path.array : stream->printable_path.array);
+		info("Output of file '%s' stopped", stream->path.array);
 	}
 
 	if (code) {
@@ -470,7 +428,7 @@ int deactivate(struct ffmpeg_muxer *stream, int code)
 	return ret;
 }
 
-void ffmpeg_mux_stop(void *data, uint64_t ts)
+static void ffmpeg_mux_stop(void *data, uint64_t ts)
 {
 	struct ffmpeg_muxer *stream = data;
 
@@ -484,12 +442,7 @@ void ffmpeg_mux_stop(void *data, uint64_t ts)
 static void signal_failure(struct ffmpeg_muxer *stream)
 {
 	char error[1024];
-	int ret;
-	int code;
-
-	size_t len;
-
-	len = os_process_pipe_read_err(stream->pipe, (uint8_t *)error, sizeof(error) - 1);
+	size_t len = os_process_pipe_read_err(stream->pipe, (uint8_t *)error, sizeof(error) - 1);
 
 	if (len > 0) {
 		error[len] = 0;
@@ -501,20 +454,8 @@ static void signal_failure(struct ffmpeg_muxer *stream)
 			"Check free disk space, output permissions, and the recording log.");
 	}
 
-	ret = deactivate(stream, 0);
-
-	switch (ret) {
-	case FFM_UNSUPPORTED:
-		code = OBS_OUTPUT_UNSUPPORTED;
-		break;
-	default:
-		if (stream->is_network) {
-			code = OBS_OUTPUT_DISCONNECTED;
-		} else {
-			code = OBS_OUTPUT_ENCODE_ERROR;
-		}
-	}
-
+	int ret = deactivate(stream, 0);
+	int code = ret == FFM_UNSUPPORTED ? OBS_OUTPUT_UNSUPPORTED : OBS_OUTPUT_ENCODE_ERROR;
 	obs_output_signal_stop(stream->output, code);
 	os_atomic_set_bool(&stream->capturing, false);
 }
@@ -576,7 +517,7 @@ static void generate_filename(struct ffmpeg_muxer *stream, struct dstr *dst, boo
 	obs_data_release(settings);
 }
 
-bool write_packet(struct ffmpeg_muxer *stream, struct encoder_packet *packet)
+static bool write_packet(struct ffmpeg_muxer *stream, struct encoder_packet *packet)
 {
 	bool is_video = packet->type == OBS_ENCODER_VIDEO;
 	size_t ret;
@@ -640,7 +581,7 @@ static bool send_video_headers(struct ffmpeg_muxer *stream)
 	return write_packet(stream, &packet);
 }
 
-bool send_headers(struct ffmpeg_muxer *stream)
+static bool send_headers(struct ffmpeg_muxer *stream)
 {
 	obs_encoder_t *aencoder;
 	size_t idx = 0;
@@ -830,7 +771,7 @@ static obs_properties_t *ffmpeg_mux_properties(void *unused)
 	return props;
 }
 
-uint64_t ffmpeg_mux_total_bytes(void *data)
+static uint64_t ffmpeg_mux_total_bytes(void *data)
 {
 	struct ffmpeg_muxer *stream = data;
 	return stream->total_bytes;

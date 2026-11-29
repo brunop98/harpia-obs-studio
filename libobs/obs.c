@@ -982,8 +982,6 @@ static bool obs_init_data(void)
 		goto fail;
 	if (pthread_mutex_init_recursive(&data->encoders_mutex) != 0)
 		goto fail;
-	if (pthread_mutex_init_recursive(&data->services_mutex) != 0)
-		goto fail;
 	if (pthread_mutex_init_recursive(&obs->data.draw_callbacks_mutex) != 0)
 		goto fail;
 	if (pthread_mutex_init_recursive(&obs->data.canvases_mutex) != 0)
@@ -1049,7 +1047,6 @@ static void obs_free_data(void)
 	FREE_OBS_LINKED_LIST(output);
 	FREE_OBS_LINKED_LIST(encoder);
 	FREE_OBS_LINKED_LIST(display);
-	FREE_OBS_LINKED_LIST(service);
 
 	FREE_OBS_HASH_TABLE(hh, &data->public_sources, source);
 	FREE_OBS_HASH_TABLE(hh_uuid, &data->sources, source);
@@ -1063,7 +1060,6 @@ static void obs_free_data(void)
 	pthread_mutex_destroy(&data->displays_mutex);
 	pthread_mutex_destroy(&data->outputs_mutex);
 	pthread_mutex_destroy(&data->encoders_mutex);
-	pthread_mutex_destroy(&data->services_mutex);
 	pthread_mutex_destroy(&data->draw_callbacks_mutex);
 	pthread_mutex_destroy(&data->canvases_mutex);
 	da_free(data->draw_callbacks);
@@ -1071,9 +1067,6 @@ static void obs_free_data(void)
 	da_free(data->tick_callbacks);
 	obs_data_release(data->private_data);
 
-	for (size_t i = 0; i < data->protocols.num; i++)
-		bfree(data->protocols.array[i]);
-	da_free(data->protocols);
 	da_free(data->sources_to_tick);
 }
 
@@ -1096,16 +1089,8 @@ static const char *obs_signals[] = {
 	"void source_rename(ptr source, string new_name, string prev_name)",
 	"void source_volume(ptr source, in out float volume)",
 	"void source_volume_level(ptr source, float level, float magnitude, float peak)",
-	"void source_transition_start(ptr source)",
-	"void source_transition_video_stop(ptr source)",
-	"void source_transition_stop(ptr source)",
 
 	"void channel_change(int channel, in out ptr source, ptr prev_source)",
-
-	"void hotkey_layout_change()",
-	"void hotkey_register(ptr hotkey)",
-	"void hotkey_unregister(ptr hotkey)",
-	"void hotkey_bindings_changed(ptr hotkey)",
 
 	"void canvas_create(ptr canvas)",
 	"void canvas_remove(ptr canvas)",
@@ -1129,77 +1114,6 @@ static inline bool obs_init_handlers(void)
 		return false;
 
 	return signal_handler_add_array(obs->signals, obs_signals);
-}
-
-static pthread_once_t obs_pthread_once_init_token = PTHREAD_ONCE_INIT;
-static inline bool obs_init_hotkeys(void)
-{
-	struct obs_core_hotkeys *hotkeys = &obs->hotkeys;
-	bool success = false;
-
-	assert(hotkeys != NULL);
-
-	hotkeys->hotkeys = NULL;
-	hotkeys->hotkey_pairs = NULL;
-	hotkeys->signals = obs->signals;
-	hotkeys->name_map_init_token = obs_pthread_once_init_token;
-	hotkeys->mute = bstrdup("Mute");
-	hotkeys->unmute = bstrdup("Unmute");
-	hotkeys->push_to_mute = bstrdup("Push-to-mute");
-	hotkeys->push_to_talk = bstrdup("Push-to-talk");
-	hotkeys->sceneitem_show = bstrdup("Show '%1'");
-	hotkeys->sceneitem_hide = bstrdup("Hide '%1'");
-
-	if (!obs_hotkeys_platform_init(hotkeys))
-		return false;
-
-	if (pthread_mutex_init_recursive(&hotkeys->mutex) != 0)
-		goto fail;
-
-	if (os_event_init(&hotkeys->stop_event, OS_EVENT_TYPE_MANUAL) != 0)
-		goto fail;
-	if (pthread_create(&hotkeys->hotkey_thread, NULL, obs_hotkey_thread, NULL))
-		goto fail;
-
-	hotkeys->strict_modifiers = true;
-	hotkeys->hotkey_thread_initialized = true;
-
-	success = true;
-
-fail:
-	return success;
-}
-
-static inline void stop_hotkeys(void)
-{
-	struct obs_core_hotkeys *hotkeys = &obs->hotkeys;
-	void *thread_ret;
-
-	if (hotkeys->hotkey_thread_initialized) {
-		os_event_signal(hotkeys->stop_event);
-		pthread_join(hotkeys->hotkey_thread, &thread_ret);
-		hotkeys->hotkey_thread_initialized = false;
-	}
-
-	os_event_destroy(hotkeys->stop_event);
-	obs_hotkeys_free();
-}
-
-static inline void obs_free_hotkeys(void)
-{
-	struct obs_core_hotkeys *hotkeys = &obs->hotkeys;
-
-	bfree(hotkeys->mute);
-	bfree(hotkeys->unmute);
-	bfree(hotkeys->push_to_mute);
-	bfree(hotkeys->push_to_talk);
-	bfree(hotkeys->sceneitem_show);
-	bfree(hotkeys->sceneitem_hide);
-
-	obs_hotkey_name_map_free();
-
-	obs_hotkeys_platform_free(hotkeys);
-	pthread_mutex_destroy(&hotkeys->mutex);
 }
 
 extern const struct obs_source_info scene_info;
@@ -1242,8 +1156,6 @@ static bool obs_init(const char *locale, const char *module_config_path, profile
 	if (!obs_init_data())
 		return false;
 	if (!obs_init_handlers())
-		return false;
-	if (!obs_init_hotkeys())
 		return false;
 
 	/* Create persistent main canvas. */
@@ -1403,17 +1315,14 @@ void obs_shutdown(void)
 
 	FREE_REGISTERED_TYPES(obs_output_info, obs->output_types);
 	FREE_REGISTERED_TYPES(obs_encoder_info, obs->encoder_types);
-	FREE_REGISTERED_TYPES(obs_service_info, obs->service_types);
 
 #undef FREE_REGISTERED_TYPES
 
 	da_free(obs->input_types);
 	da_free(obs->filter_types);
-	da_free(obs->transition_types);
 
 	stop_video();
 	stop_audio();
-	stop_hotkeys();
 
 	module = obs->first_module;
 	while (module) {
@@ -1435,7 +1344,6 @@ void obs_shutdown(void)
 	obs_free_audio();
 	obs_free_video();
 	os_task_queue_destroy(obs->destruction_task_thread);
-	obs_free_hotkeys();
 	obs_free_graphics();
 	proc_handler_destroy(obs->procs);
 	signal_handler_destroy(obs->signals);
@@ -1772,14 +1680,6 @@ bool obs_enum_filter_types(size_t idx, const char **id)
 	return true;
 }
 
-bool obs_enum_transition_types(size_t idx, const char **id)
-{
-	if (idx >= obs->transition_types.num)
-		return false;
-	*id = obs->transition_types.array[idx].id;
-	return true;
-}
-
 bool obs_enum_output_types(size_t idx, const char **id)
 {
 	if (idx >= obs->output_types.num)
@@ -1793,14 +1693,6 @@ bool obs_enum_encoder_types(size_t idx, const char **id)
 	if (idx >= obs->encoder_types.num)
 		return false;
 	*id = obs->encoder_types.array[idx].id;
-	return true;
-}
-
-bool obs_enum_service_types(size_t idx, const char **id)
-{
-	if (idx >= obs->service_types.num)
-		return false;
-	*id = obs->service_types.array[idx].id;
 	return true;
 }
 
@@ -1948,11 +1840,6 @@ void obs_enum_encoders(bool (*enum_proc)(void *, obs_encoder_t *), void *param)
 	obs_enum(&obs->data.first_encoder, &obs->data.encoders_mutex, enum_proc, param);
 }
 
-void obs_enum_services(bool (*enum_proc)(void *, obs_service_t *), void *param)
-{
-	obs_enum(&obs->data.first_service, &obs->data.services_mutex, enum_proc, param);
-}
-
 void obs_enum_canvases(bool (*enum_proc)(void *, obs_canvas_t *), void *param)
 {
 	struct obs_context_data *start = (struct obs_context_data *)obs->data.named_canvases;
@@ -2027,11 +1914,6 @@ static inline void *obs_encoder_addref_safe_(void *ref)
 	return obs_encoder_get_ref(ref);
 }
 
-static inline void *obs_service_addref_safe_(void *ref)
-{
-	return obs_service_get_ref(ref);
-}
-
 static inline void *obs_canvas_addref_safe_(void *ref)
 {
 	return obs_canvas_get_ref(ref);
@@ -2080,40 +1962,6 @@ obs_scene_t *obs_canvas_get_scene_by_name(obs_canvas_t *canvas, const char *name
 	return scene;
 }
 
-obs_source_t *obs_get_transition_by_name(const char *name)
-{
-	struct obs_source **first = &obs->data.sources;
-	struct obs_source *source;
-
-	pthread_mutex_lock(&obs->data.sources_mutex);
-
-	/* Transitions are private but can be found via this method, so we
-	 * can't look them up by name in the public_sources hash table. */
-	source = *first;
-	while (source) {
-		if (source->info.type == OBS_SOURCE_TYPE_TRANSITION && strcmp(source->context.name, name) == 0) {
-			source = obs_source_addref_safe_(source);
-			break;
-		}
-		source = (void *)source->context.hh_uuid.next;
-	}
-
-	pthread_mutex_unlock(&obs->data.sources_mutex);
-	return source;
-}
-
-obs_source_t *obs_get_transition_by_uuid(const char *uuid)
-{
-	obs_source_t *source = obs_get_source_by_uuid(uuid);
-
-	if (source && source->info.type == OBS_SOURCE_TYPE_TRANSITION)
-		return source;
-	else if (source)
-		obs_source_release(source);
-
-	return NULL;
-}
-
 obs_output_t *obs_get_output_by_name(const char *name)
 {
 	return get_context_by_name(&obs->data.first_output, name, &obs->data.outputs_mutex, obs_output_addref_safe_);
@@ -2122,11 +1970,6 @@ obs_output_t *obs_get_output_by_name(const char *name)
 obs_encoder_t *obs_get_encoder_by_name(const char *name)
 {
 	return get_context_by_name(&obs->data.first_encoder, name, &obs->data.encoders_mutex, obs_encoder_addref_safe_);
-}
-
-obs_service_t *obs_get_service_by_name(const char *name)
-{
-	return get_context_by_name(&obs->data.first_service, name, &obs->data.services_mutex, obs_service_addref_safe_);
 }
 
 gs_effect_t *obs_get_base_effect(enum obs_base_effect effect)
@@ -2262,7 +2105,6 @@ static obs_source_t *obs_load_source_type(obs_data_t *source_data, bool is_priva
 	const char *id = obs_data_get_string(source_data, "id");
 	const char *v_id = obs_data_get_string(source_data, "versioned_id");
 	obs_data_t *settings = obs_data_get_obj(source_data, "settings");
-	obs_data_t *hotkeys = obs_data_get_obj(source_data, "hotkeys");
 	obs_canvas_t *canvas = NULL;
 	double volume;
 	double balance;
@@ -2289,7 +2131,7 @@ static obs_source_t *obs_load_source_type(obs_data_t *source_data, bool is_priva
 		}
 	}
 
-	source = obs_source_create_set_last_ver(canvas, v_id, name, uuid, settings, hotkeys, prev_ver, is_private);
+	source = obs_source_create_set_last_ver(canvas, v_id, name, uuid, settings, prev_ver, is_private);
 
 	if (source->owns_info_id) {
 		bfree((void *)source->info.unversioned_id);
@@ -2297,7 +2139,6 @@ static obs_source_t *obs_load_source_type(obs_data_t *source_data, bool is_priva
 	}
 
 	obs_canvas_release(canvas);
-	obs_data_release(hotkeys);
 
 	caps = obs_source_get_output_flags(source);
 
@@ -2325,18 +2166,6 @@ static obs_source_t *obs_load_source_type(obs_data_t *source_data, bool is_priva
 
 	obs_data_set_default_bool(source_data, "muted", false);
 	obs_source_set_muted(source, obs_data_get_bool(source_data, "muted"));
-
-	obs_data_set_default_bool(source_data, "push-to-mute", false);
-	obs_source_enable_push_to_mute(source, obs_data_get_bool(source_data, "push-to-mute"));
-
-	obs_data_set_default_int(source_data, "push-to-mute-delay", 0);
-	obs_source_set_push_to_mute_delay(source, obs_data_get_int(source_data, "push-to-mute-delay"));
-
-	obs_data_set_default_bool(source_data, "push-to-talk", false);
-	obs_source_enable_push_to_talk(source, obs_data_get_bool(source_data, "push-to-talk"));
-
-	obs_data_set_default_int(source_data, "push-to-talk-delay", 0);
-	obs_source_set_push_to_talk_delay(source, obs_data_get_int(source_data, "push-to-talk-delay"));
 
 	di_mode = (int)obs_data_get_int(source_data, "deinterlace_mode");
 	obs_source_set_deinterlace_mode(source, (enum obs_deinterlace_mode)di_mode);
@@ -2417,15 +2246,11 @@ void obs_load_sources(obs_data_array_t *array, obs_load_source_cb cb, void *priv
 	/* tell sources that we want to load */
 	for (i = 0; i < sources.num; i++) {
 		obs_source_t *source = sources.array[i];
-		obs_data_t *source_data = obs_data_array_item(array, i);
 		if (source) {
-			if (source->info.type == OBS_SOURCE_TYPE_TRANSITION)
-				obs_transition_load(source, source_data);
 			obs_source_load2(source);
 			if (cb)
 				cb(private_data, source);
 		}
-		obs_data_release(source_data);
 	}
 
 	for (i = 0; i < sources.num; i++)
@@ -2439,8 +2264,6 @@ obs_data_t *obs_save_source(obs_source_t *source)
 	obs_data_array_t *filters = obs_data_array_create();
 	obs_data_t *source_data = obs_data_create();
 	obs_data_t *settings = obs_source_get_settings(source);
-	obs_data_t *hotkey_data = source->context.hotkey_data;
-	obs_data_t *hotkeys;
 	float volume = obs_source_get_volume(source);
 	float balance = obs_source_get_balance_value(source);
 	uint32_t mixers = obs_source_get_audio_mixers(source);
@@ -2452,10 +2275,6 @@ obs_data_t *obs_save_source(obs_source_t *source)
 	const char *v_id = source->info.id;
 	bool enabled = obs_source_enabled(source);
 	bool muted = obs_source_muted(source);
-	bool push_to_mute = obs_source_push_to_mute_enabled(source);
-	uint64_t ptm_delay = obs_source_get_push_to_mute_delay(source);
-	bool push_to_talk = obs_source_push_to_talk_enabled(source);
-	uint64_t ptt_delay = obs_source_get_push_to_talk_delay(source);
 	int m_type = (int)obs_source_get_monitoring_type(source);
 	int di_mode = (int)obs_source_get_deinterlace_mode(source);
 	int di_order = (int)obs_source_get_deinterlace_field_order(source);
@@ -2463,13 +2282,6 @@ obs_data_t *obs_save_source(obs_source_t *source)
 	DARRAY(obs_source_t *) filters_copy;
 
 	obs_source_save(source);
-	hotkeys = obs_hotkeys_save_source(source);
-
-	if (hotkeys) {
-		obs_data_release(hotkey_data);
-		source->context.hotkey_data = hotkeys;
-		hotkey_data = hotkeys;
-	}
 
 	obs_data_set_int(source_data, "prev_ver", LIBOBS_API_VER);
 
@@ -2485,11 +2297,6 @@ obs_data_t *obs_save_source(obs_source_t *source)
 	obs_data_set_double(source_data, "balance", balance);
 	obs_data_set_bool(source_data, "enabled", enabled);
 	obs_data_set_bool(source_data, "muted", muted);
-	obs_data_set_bool(source_data, "push-to-mute", push_to_mute);
-	obs_data_set_int(source_data, "push-to-mute-delay", ptm_delay);
-	obs_data_set_bool(source_data, "push-to-talk", push_to_talk);
-	obs_data_set_int(source_data, "push-to-talk-delay", ptt_delay);
-	obs_data_set_obj(source_data, "hotkeys", hotkey_data);
 	obs_data_set_int(source_data, "deinterlace_mode", di_mode);
 	obs_data_set_int(source_data, "deinterlace_field_order", di_order);
 	obs_data_set_int(source_data, "monitoring_type", m_type);
@@ -2500,9 +2307,6 @@ obs_data_t *obs_save_source(obs_source_t *source)
 	}
 
 	obs_data_set_obj(source_data, "private_settings", source->private_settings);
-
-	if (source->info.type == OBS_SOURCE_TYPE_TRANSITION)
-		obs_transition_save(source, source_data);
 
 	pthread_mutex_lock(&source->filter_mutex);
 	da_init(filters_copy);
@@ -2619,8 +2423,7 @@ static inline char *dup_name(const char *name, bool private)
 }
 
 static inline bool obs_context_data_init_wrap(struct obs_context_data *context, enum obs_obj_type type,
-					      obs_data_t *settings, const char *name, const char *uuid,
-					      obs_data_t *hotkey_data, bool private)
+					      obs_data_t *settings, const char *name, const char *uuid, bool private)
 {
 	assert(context);
 	memset(context, 0, sizeof(*context));
@@ -2647,14 +2450,13 @@ static inline bool obs_context_data_init_wrap(struct obs_context_data *context, 
 
 	context->name = dup_name(name, private);
 	context->settings = obs_data_newref(settings);
-	context->hotkey_data = obs_data_newref(hotkey_data);
 	return true;
 }
 
 bool obs_context_data_init(struct obs_context_data *context, enum obs_obj_type type, obs_data_t *settings,
-			   const char *name, const char *uuid, obs_data_t *hotkey_data, bool private)
+			   const char *name, const char *uuid, bool private)
 {
-	if (obs_context_data_init_wrap(context, type, settings, name, uuid, hotkey_data, private)) {
+	if (obs_context_data_init_wrap(context, type, settings, name, uuid, private)) {
 		return true;
 	} else {
 		obs_context_data_free(context);
@@ -2664,7 +2466,6 @@ bool obs_context_data_init(struct obs_context_data *context, enum obs_obj_type t
 
 void obs_context_data_free(struct obs_context_data *context)
 {
-	obs_hotkeys_context_release(context);
 	signal_handler_destroy(context->signals);
 	proc_handler_destroy(context->procs);
 	obs_data_release(context->settings);
@@ -2918,8 +2719,6 @@ const char *obs_obj_get_id(void *obj)
 		return ((obs_output_t *)obj)->info.id;
 	case OBS_OBJ_TYPE_ENCODER:
 		return ((obs_encoder_t *)obj)->info.id;
-	case OBS_OBJ_TYPE_SERVICE:
-		return ((obs_service_t *)obj)->info.id;
 	default:;
 	}
 
@@ -3456,25 +3255,6 @@ bool obs_weak_object_expired(obs_weak_object_t *weak)
 bool obs_weak_object_references_object(obs_weak_object_t *weak, obs_object_t *object)
 {
 	return weak && object && weak->object == object;
-}
-
-bool obs_is_output_protocol_registered(const char *protocol)
-{
-	for (size_t i = 0; i < obs->data.protocols.num; i++) {
-		if (strcmp(protocol, obs->data.protocols.array[i]) == 0)
-			return true;
-	}
-
-	return false;
-}
-
-bool obs_enum_output_protocols(size_t idx, char **protocol)
-{
-	if (idx >= obs->data.protocols.num)
-		return false;
-
-	*protocol = obs->data.protocols.array[idx];
-	return true;
 }
 
 obs_canvas_t *obs_get_main_canvas(void)

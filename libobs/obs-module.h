@@ -67,7 +67,6 @@ bool obs_module_load(void)
  *
  * Other module types:
  * - @ref obs_register_encoder()
- * - @ref obs_register_service()
  * - @ref obs_register_output()
  *
  */
@@ -92,7 +91,7 @@ bool obs_module_load(void)
 
 /**
  * Required: Called when the module is loaded.  Use this function to load all
- * the sources/encoders/outputs/services for your module, or anything else that
+ * the sources/encoders/outputs for your module, or anything else that
  * may need loading.
  *
  * @return           Return true to continue loading the module, otherwise

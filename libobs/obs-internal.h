@@ -78,11 +78,6 @@ struct packet_callback {
 	void *param;
 };
 
-struct reconnect_callback {
-	bool (*reconnect_cb)(void *data, obs_output_t *output, int code);
-	void *param;
-};
-
 /* ------------------------------------------------------------------------- */
 /* validity checks */
 
@@ -100,7 +95,6 @@ static inline bool obs_object_valid(const void *obj, const char *f, const char *
 #define obs_source_valid obs_ptr_valid
 #define obs_output_valid obs_ptr_valid
 #define obs_encoder_valid obs_ptr_valid
-#define obs_service_valid obs_ptr_valid
 
 /* ------------------------------------------------------------------------- */
 /* modules */
@@ -134,7 +128,6 @@ struct obs_module {
 	DARRAY(char *) sources;
 	DARRAY(char *) outputs;
 	DARRAY(char *) encoders;
-	DARRAY(char *) services;
 };
 
 struct obs_disabled_module {
@@ -148,7 +141,6 @@ struct obs_disabled_module {
 	DARRAY(char *) sources;
 	DARRAY(char *) outputs;
 	DARRAY(char *) encoders;
-	DARRAY(char *) services;
 };
 
 extern void free_module(struct obs_module *mod);
@@ -204,67 +196,6 @@ static inline bool check_path(const char *data, const char *path, struct dstr *o
 
 	return os_file_exists(output->array);
 }
-
-/* ------------------------------------------------------------------------- */
-/* hotkeys */
-
-struct obs_hotkey {
-	obs_hotkey_id id;
-	char *name;
-	char *description;
-
-	obs_hotkey_func func;
-	void *data;
-	int pressed;
-
-	obs_hotkey_registerer_t registerer_type;
-	void *registerer;
-
-	obs_hotkey_id pair_partner_id;
-
-	UT_hash_handle hh;
-};
-
-struct obs_hotkey_pair {
-	obs_hotkey_pair_id pair_id;
-	obs_hotkey_id id[2];
-	obs_hotkey_active_func func[2];
-	bool pressed0;
-	bool pressed1;
-	void *data[2];
-
-	UT_hash_handle hh;
-};
-
-typedef struct obs_hotkey_pair obs_hotkey_pair_t;
-
-typedef struct obs_hotkeys_platform obs_hotkeys_platform_t;
-
-void *obs_hotkey_thread(void *param);
-
-struct obs_core_hotkeys;
-bool obs_hotkeys_platform_init(struct obs_core_hotkeys *hotkeys);
-void obs_hotkeys_platform_free(struct obs_core_hotkeys *hotkeys);
-bool obs_hotkeys_platform_is_pressed(obs_hotkeys_platform_t *context, obs_key_t key);
-
-const char *obs_get_hotkey_translation(obs_key_t key, const char *def);
-
-struct obs_context_data;
-void obs_hotkeys_context_release(struct obs_context_data *context);
-
-void obs_hotkeys_free(void);
-
-struct obs_hotkey_binding {
-	obs_key_combination_t key;
-	bool pressed;
-	bool modifiers_match;
-
-	obs_hotkey_id hotkey_id;
-	obs_hotkey_t *hotkey;
-};
-
-struct obs_hotkey_name_map_item;
-void obs_hotkey_name_map_free(void);
 
 /* ------------------------------------------------------------------------- */
 /* views */
@@ -477,13 +408,11 @@ struct obs_core_data {
 	struct obs_display *first_display;
 	struct obs_output *first_output;
 	struct obs_encoder *first_encoder;
-	struct obs_service *first_service;
 
 	pthread_mutex_t sources_mutex;
 	pthread_mutex_t displays_mutex;
 	pthread_mutex_t outputs_mutex;
 	pthread_mutex_t encoders_mutex;
-	pthread_mutex_t services_mutex;
 	pthread_mutex_t audio_sources_mutex;
 	pthread_mutex_t draw_callbacks_mutex;
 	pthread_mutex_t canvases_mutex;
@@ -500,43 +429,7 @@ struct obs_core_data {
 
 	volatile bool valid;
 
-	DARRAY(char *) protocols;
 	DARRAY(obs_source_t *) sources_to_tick;
-};
-
-/* user hotkeys */
-struct obs_core_hotkeys {
-	pthread_mutex_t mutex;
-	obs_hotkey_t *hotkeys;
-	obs_hotkey_id next_id;
-	obs_hotkey_pair_t *hotkey_pairs;
-	obs_hotkey_pair_id next_pair_id;
-
-	pthread_t hotkey_thread;
-	bool hotkey_thread_initialized;
-	os_event_t *stop_event;
-	bool thread_disable_press;
-	bool strict_modifiers;
-	bool reroute_hotkeys;
-	DARRAY(obs_hotkey_binding_t) bindings;
-
-	obs_hotkey_callback_router_func router_func;
-	void *router_func_data;
-
-	obs_hotkeys_platform_t *platform_context;
-
-	pthread_once_t name_map_init_token;
-	struct obs_hotkey_name_map_item *name_map;
-
-	signal_handler_t *signals;
-
-	char *translations[OBS_KEY_LAST_VALUE];
-	char *mute;
-	char *unmute;
-	char *push_to_mute;
-	char *push_to_talk;
-	char *sceneitem_show;
-	char *sceneitem_hide;
 };
 
 typedef DARRAY(struct obs_source_info) obs_source_info_array_t;
@@ -553,10 +446,8 @@ struct obs_core {
 	obs_source_info_array_t source_types;
 	obs_source_info_array_t input_types;
 	obs_source_info_array_t filter_types;
-	obs_source_info_array_t transition_types;
 	DARRAY(struct obs_output_info) output_types;
 	DARRAY(struct obs_encoder_info) encoder_types;
-	DARRAY(struct obs_service_info) service_types;
 
 	signal_handler_t *signals;
 	proc_handler_t *procs;
@@ -571,7 +462,6 @@ struct obs_core {
 	struct obs_core_video video;
 	struct obs_core_audio audio;
 	struct obs_core_data data;
-	struct obs_core_hotkeys hotkeys;
 
 	os_task_queue_t *destruction_task_thread;
 
@@ -634,10 +524,6 @@ struct obs_context_data {
 	struct obs_weak_object *control;
 	obs_destroy_cb destroy;
 
-	DARRAY(obs_hotkey_id) hotkeys;
-	DARRAY(obs_hotkey_pair_id) hotkey_pairs;
-	obs_data_t *hotkey_data;
-
 	DARRAY(char *) rename_cache;
 	pthread_mutex_t rename_cache_mutex;
 
@@ -652,7 +538,7 @@ struct obs_context_data {
 };
 
 extern bool obs_context_data_init(struct obs_context_data *context, enum obs_obj_type type, obs_data_t *settings,
-				  const char *name, const char *uuid, obs_data_t *hotkey_data, bool private);
+				  const char *name, const char *uuid, bool private);
 extern void obs_context_init_control(struct obs_context_data *context, void *object, obs_destroy_cb destroy);
 extern void obs_context_data_free(struct obs_context_data *context);
 
@@ -758,8 +644,6 @@ struct async_frame {
 enum audio_action_type {
 	AUDIO_ACTION_VOL,
 	AUDIO_ACTION_MUTE,
-	AUDIO_ACTION_PTT,
-	AUDIO_ACTION_PTM,
 };
 
 struct audio_action {
@@ -945,46 +829,6 @@ struct obs_source {
 	bool rendering_filter;
 	bool filter_bypass_active;
 
-	/* sources specific hotkeys */
-	obs_hotkey_pair_id mute_unmute_key;
-	obs_hotkey_id push_to_mute_key;
-	obs_hotkey_id push_to_talk_key;
-	bool push_to_mute_enabled;
-	bool push_to_mute_pressed;
-	bool user_push_to_mute_pressed;
-	bool push_to_talk_enabled;
-	bool push_to_talk_pressed;
-	bool user_push_to_talk_pressed;
-	uint64_t push_to_mute_delay;
-	uint64_t push_to_mute_stop_time;
-	uint64_t push_to_talk_delay;
-	uint64_t push_to_talk_stop_time;
-
-	/* transitions */
-	uint64_t transition_start_time;
-	uint64_t transition_duration;
-	pthread_mutex_t transition_tex_mutex;
-	gs_texrender_t *transition_texrender[2];
-	pthread_mutex_t transition_mutex;
-	obs_source_t *transition_sources[2];
-	float transition_manual_clamp;
-	float transition_manual_torque;
-	float transition_manual_target;
-	float transition_manual_val;
-	bool transitioning_video;
-	bool transitioning_audio;
-	bool transition_source_active[2];
-	uint32_t transition_alignment;
-	uint32_t transition_actual_cx;
-	uint32_t transition_actual_cy;
-	uint32_t transition_cx;
-	uint32_t transition_cy;
-	uint32_t transition_fixed_duration;
-	bool transition_use_fixed_duration;
-	enum obs_transition_mode transition_mode;
-	enum obs_transition_scale_type transition_scale_type;
-	struct matrix4 transition_matrices[2];
-
 	/* color space */
 	gs_texrender_t *color_space_texrender;
 
@@ -1005,25 +849,16 @@ struct obs_source {
 
 extern struct obs_source_info *get_source_info(const char *id);
 extern struct obs_source_info *get_source_info2(const char *unversioned_id, uint32_t ver);
-extern bool obs_source_init_context(struct obs_source *source, obs_data_t *settings, const char *name, const char *uuid,
-				    obs_data_t *hotkey_data, bool private);
-
-extern bool obs_transition_init(obs_source_t *transition);
-extern void obs_transition_free(obs_source_t *transition);
-extern void obs_transition_tick(obs_source_t *transition, float t);
-extern void obs_transition_enum_sources(obs_source_t *transition, obs_source_enum_proc_t enum_callback, void *param);
-extern void obs_transition_save(obs_source_t *source, obs_data_t *data);
-extern void obs_transition_load(obs_source_t *source, obs_data_t *data);
 
 struct audio_monitor *audio_monitor_create(obs_source_t *source);
 void audio_monitor_reset(struct audio_monitor *monitor);
 extern void audio_monitor_destroy(struct audio_monitor *monitor);
 
 extern obs_source_t *obs_source_create_canvas(obs_canvas_t *canvas, const char *id, const char *name,
-					      obs_data_t *settings, obs_data_t *hotkey_data);
+					      obs_data_t *settings);
 extern obs_source_t *obs_source_create_set_last_ver(obs_canvas_t *canvas, const char *id, const char *name,
-						    const char *uuid, obs_data_t *settings, obs_data_t *hotkey_data,
-						    uint32_t last_obs_ver, bool is_private);
+						    const char *uuid, obs_data_t *settings, uint32_t last_obs_ver,
+						    bool is_private);
 
 extern void obs_source_destroy(struct obs_source *source);
 extern void obs_source_addref(obs_source_t *source);
@@ -1145,20 +980,6 @@ extern void deinterlace_render(obs_source_t *s);
 /* ------------------------------------------------------------------------- */
 /* outputs  */
 
-enum delay_msg {
-	DELAY_MSG_PACKET,
-	DELAY_MSG_START,
-	DELAY_MSG_STOP,
-};
-
-struct delay_data {
-	enum delay_msg msg;
-	uint64_t ts;
-	struct encoder_packet packet;
-	bool packet_time_valid;
-	struct encoder_packet_time packet_time;
-};
-
 typedef void (*encoded_callback_t)(void *data, struct encoder_packet *packet, struct encoder_packet_time *frame_time);
 
 struct obs_weak_output {
@@ -1214,16 +1035,6 @@ struct obs_output {
 	size_t interleaver_max_batch_size;
 	int stop_code;
 
-	int reconnect_retry_sec;
-	int reconnect_retry_max;
-	int reconnect_retries;
-	uint32_t reconnect_retry_cur_msec;
-	float reconnect_retry_exp;
-	pthread_t reconnect_thread;
-	os_event_t *reconnect_stop_event;
-	volatile bool reconnecting;
-	volatile bool reconnect_thread_active;
-
 	uint32_t starting_drawn_count;
 	uint32_t starting_lagged_count;
 
@@ -1235,7 +1046,6 @@ struct obs_output {
 	audio_t *audio;
 	obs_encoder_t *video_encoders[MAX_OUTPUT_VIDEO_ENCODERS];
 	obs_encoder_t *audio_encoders[MAX_OUTPUT_AUDIO_ENCODERS];
-	obs_service_t *service;
 	size_t mixer_mask;
 
 	struct pause_data pause;
@@ -1263,20 +1073,7 @@ struct obs_output {
 	pthread_mutex_t pkt_callbacks_mutex;
 	DARRAY(struct packet_callback) pkt_callbacks;
 
-	struct reconnect_callback reconnect_callback;
-
 	bool valid;
-
-	uint64_t active_delay_ns;
-	encoded_callback_t delay_callback;
-	struct deque delay_data; /* struct delay_data */
-	pthread_mutex_t delay_mutex;
-	uint32_t delay_sec;
-	uint32_t delay_flags;
-	uint32_t delay_cur_flags;
-	volatile long delay_restart_refs;
-	volatile bool delay_active;
-	volatile bool delay_capturing;
 
 	char *last_error_message;
 
@@ -1290,13 +1087,6 @@ static inline void do_output_signal(struct obs_output *output, const char *signa
 	signal_handler_signal(output->context.signals, signal, &params);
 	calldata_free(&params);
 }
-
-extern void process_delay(void *data, struct encoder_packet *packet, struct encoder_packet_time *packet_time);
-extern void obs_output_cleanup_delay(obs_output_t *output);
-extern bool obs_output_delay_start(obs_output_t *output);
-extern void obs_output_delay_stop(obs_output_t *output);
-extern bool obs_output_actual_start(obs_output_t *output);
-extern void obs_output_actual_stop(obs_output_t *output, bool force, uint64_t ts);
 
 extern const struct obs_output_info *find_output(const char *id);
 
@@ -1453,34 +1243,6 @@ extern bool do_encode(struct obs_encoder *encoder, struct encoder_frame *frame, 
 extern void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received, struct encoder_packet *pkt);
 
 void obs_encoder_destroy(obs_encoder_t *encoder);
-
-/* ------------------------------------------------------------------------- */
-/* services */
-
-struct obs_weak_service {
-	struct obs_weak_ref ref;
-	struct obs_service *service;
-};
-
-struct obs_service {
-	struct obs_context_data context;
-	struct obs_service_info info;
-
-	/* indicates ownership of the info.id buffer */
-	bool owns_info_id;
-
-	bool active;
-	bool destroy;
-	struct obs_output *output;
-};
-
-extern const struct obs_service_info *find_service(const char *id);
-
-extern void obs_service_activate(struct obs_service *service);
-extern void obs_service_deactivate(struct obs_service *service, bool remove);
-extern bool obs_service_initialize(struct obs_service *service, struct obs_output *output);
-
-void obs_service_destroy(obs_service_t *service);
 
 void obs_output_remove_encoder_internal(struct obs_output *output, struct obs_encoder *encoder);
 

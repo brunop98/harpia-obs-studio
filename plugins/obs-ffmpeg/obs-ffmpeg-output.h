@@ -7,19 +7,15 @@
 #include <libswscale/swscale.h>
 
 struct ffmpeg_cfg {
-	const char *url;
+	const char *path;
 	const char *format_name;
 	const char *format_mime_type;
 	const char *muxer_settings;
-	const char *protocol_settings; // not used yet for SRT nor RIST
 	int gop_size;
 	int video_bitrate;
 	int audio_bitrate;
 	const char *video_encoder;
-	int video_encoder_id;
 	const char *audio_encoder;
-	int audio_encoder_id;
-	int audio_bitrates[MAX_AUDIO_MIXES]; // multi-track
 	const char *video_settings;
 	const char *audio_settings;
 	int audio_mix_count;
@@ -36,13 +32,6 @@ struct ffmpeg_cfg {
 	int width;
 	int height;
 	int frame_size; // audio frame size
-	const char *username;
-	const char *password;
-	const char *stream_id;
-	const char *encrypt_passphrase;
-	bool is_srt;
-	bool is_rist;
-	int srt_pkt_size;
 };
 
 struct ffmpeg_audio_info {
@@ -90,9 +79,6 @@ struct ffmpeg_output {
 	volatile bool active;
 	struct ffmpeg_data ff_data;
 
-	bool connecting;
-	pthread_t start_thread;
-
 	uint64_t total_bytes;
 
 	uint64_t audio_start_ts;
@@ -108,6 +94,3 @@ struct ffmpeg_output {
 
 	DARRAY(AVPacket *) packets;
 };
-
-bool ffmpeg_data_init(struct ffmpeg_data *data, struct ffmpeg_cfg *config);
-void ffmpeg_data_free(struct ffmpeg_data *data);

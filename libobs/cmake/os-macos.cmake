@@ -4,7 +4,6 @@ target_link_libraries(
     "$<LINK_LIBRARY:FRAMEWORK,AppKit.framework>"
     "$<LINK_LIBRARY:FRAMEWORK,AudioToolbox.framework>"
     "$<LINK_LIBRARY:FRAMEWORK,AudioUnit.framework>"
-    "$<LINK_LIBRARY:FRAMEWORK,Carbon.framework>"
     "$<LINK_LIBRARY:FRAMEWORK,Cocoa.framework>"
     "$<LINK_LIBRARY:FRAMEWORK,CoreAudio.framework>"
     "$<LINK_LIBRARY:FRAMEWORK,IOKit.framework>"

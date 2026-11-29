@@ -44,7 +44,6 @@ target_sources(
     audio-monitoring/win32/wasapi-output.c
     audio-monitoring/win32/wasapi-output.h
     libobs.rc
-    obs-win-crash-handler.c
     obs-windows.c
     util/pipe-windows.c
     util/platform-windows.c
@@ -62,14 +61,9 @@ target_sources(
 
 target_compile_options(libobs PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:/EHc->)
 
-set_source_files_properties(
-  obs-win-crash-handler.c
-  PROPERTIES COMPILE_DEFINITIONS OBS_VERSION="${OBS_VERSION_CANONICAL}"
-)
-
 target_link_libraries(
   libobs
-  PRIVATE Avrt Dwmapi Dxgi winmm Rpcrt4 OBS::obfuscate OBS::winhandle OBS::COMutils
+  PRIVATE Avrt Dwmapi Dxgi Dxguid winmm Rpcrt4 OBS::obfuscate OBS::winhandle OBS::COMutils
   PUBLIC OBS::w32-pthreads
 )
 

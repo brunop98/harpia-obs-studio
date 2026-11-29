@@ -141,7 +141,7 @@ static obs_canvas_t *obs_canvas_create_internal(const char *name, const char *uu
 	struct obs_canvas *canvas = bzalloc(sizeof(struct obs_canvas));
 	canvas->flags = flags;
 
-	if (!obs_context_data_init(&canvas->context, OBS_OBJ_TYPE_CANVAS, NULL, name, uuid, NULL, private))
+	if (!obs_context_data_init(&canvas->context, OBS_OBJ_TYPE_CANVAS, NULL, name, uuid, private))
 		return NULL;
 
 	if (!signal_handler_add_array(canvas->context.signals, canvas_signals)) {
@@ -483,7 +483,7 @@ obs_source_t *obs_canvas_get_channel(obs_canvas_t *canvas, uint32_t channel)
 
 obs_scene_t *obs_canvas_scene_create(obs_canvas_t *canvas, const char *name)
 {
-	struct obs_source *source = obs_source_create_canvas(canvas, "scene", name, NULL, NULL);
+	struct obs_source *source = obs_source_create_canvas(canvas, "scene", name, NULL);
 	return source->context.data;
 }
 

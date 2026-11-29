@@ -33,8 +33,7 @@ extern "C" {
 enum obs_source_type {
 	OBS_SOURCE_TYPE_INPUT,
 	OBS_SOURCE_TYPE_FILTER,
-	OBS_SOURCE_TYPE_TRANSITION,
-	OBS_SOURCE_TYPE_SCENE,
+	OBS_SOURCE_TYPE_SCENE = 3,
 };
 
 enum obs_balance_type {
@@ -134,8 +133,6 @@ enum obs_media_state {
  * When used specifies that the source composites one or more sub-sources.
  * Sources that render sub-sources must implement the audio_render callback
  * in order to perform custom mixing of sub-sources.
- *
- * This capability flag is always set for transitions.
  */
 #define OBS_SOURCE_COMPOSITE (1 << 6)
 
@@ -231,7 +228,7 @@ struct obs_source_info {
 	 *
 	 * OBS_SOURCE_TYPE_INPUT for input sources,
 	 * OBS_SOURCE_TYPE_FILTER for filter sources, and
-	 * OBS_SOURCE_TYPE_TRANSITION for transition sources.
+	 * OBS_SOURCE_TYPE_SCENE for scenes.
 	 */
 	enum obs_source_type type;
 
@@ -324,7 +321,7 @@ struct obs_source_info {
 	/**
 	 * Called when rendering the source with the graphics subsystem.
 	 *
-	 * If this is an input/transition source, this is called to draw the
+	 * If this is an input source, this is called to draw the
 	 * source texture with the graphics subsystem using the specified
 	 * effect.
 	 *
@@ -493,8 +490,8 @@ struct obs_source_info {
 	 */
 	void (*enum_all_sources)(void *data, obs_source_enum_proc_t enum_callback, void *param);
 
-	void (*transition_start)(void *data);
-	void (*transition_stop)(void *data);
+	/* Reserved slots in the source module ABI. */
+	void (*reserved_callbacks[2])(void *data);
 
 	/**
 	 * Gets the default settings for this source

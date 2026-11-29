@@ -1,7 +1,7 @@
 find_package(
   FFmpeg
   6.1
-  REQUIRED avcodec avfilter avdevice avutil swscale avformat swresample
+  REQUIRED avcodec avfilter avutil swscale avformat swresample
 )
 
 if(NOT TARGET OBS::opts-parser)

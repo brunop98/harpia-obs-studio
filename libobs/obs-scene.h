@@ -79,17 +79,10 @@ struct obs_scene_item {
 	bool crop_to_bounds;
 	struct obs_sceneitem_crop bounds_crop;
 
-	obs_hotkey_pair_id toggle_visibility;
-
 	obs_data_t *private_settings;
 
 	pthread_mutex_t actions_mutex;
 	DARRAY(struct item_action) audio_actions;
-
-	struct obs_source *show_transition;
-	struct obs_source *hide_transition;
-	uint32_t show_transition_duration;
-	uint32_t hide_transition_duration;
 
 	/* would do **prev_next, but not really great for reordering */
 	struct obs_scene_item *prev;

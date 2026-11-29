@@ -22,14 +22,9 @@ target_sources(
             src/source/dshow-media-type.cpp
             src/source/dshow-media-type.hpp
             src/source/dshowcapture.cpp
-            src/source/dshowencode.cpp
-            src/source/encoder.cpp
-            src/source/encoder.hpp
             src/source/external/IVideoCaptureFilter.h
             src/source/log.cpp
             src/source/log.hpp
-            src/source/output-filter.cpp
-            src/source/output-filter.hpp
             src/external/capture-device-support/Library/EGAVResult.cpp
             src/external/capture-device-support/Library/ElgatoUVCDevice.cpp
             src/external/capture-device-support/Library/win/EGAVHIDImplementation.cpp

@@ -48,14 +48,7 @@ static inline bool is_individual_audio_source(obs_source_t *source)
 	       !(source->info.output_flags & OBS_SOURCE_COMPOSITE);
 }
 
-/*
- * This version of push_audio_tree checks whether any source is an Audio Output Capture source ('Desktop Audio',
- * 'wasapi_output_capture' on Windows, 'pulse_output_capture' on Linux, 'coreaudio_output_capture' on macOS), & if the
- * corresponding device is the monitoring device. It then sets the core audio bool 'prevent_monitoring_duplication' to
- * true, which will silence all monitored sources (unless the Audio Output Capture source is muted).
- * Moreover, it has the purpose of detecting sources which appear several times in the audio tree. They are then tagged
- * as such to avoid their mixing in scenes and transitions and mixed directly as root_nodes.
- */
+/* Mix sources that appear several times in the audio tree once as root nodes. */
 static void push_audio_tree2(obs_source_t *parent, obs_source_t *source, void *p)
 {
 	if (obs_source_removed(source))

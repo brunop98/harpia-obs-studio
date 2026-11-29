@@ -1,13 +1,8 @@
 cmake_minimum_required(VERSION 3.28...3.30)
 
 option(ENABLE_FFMPEG_LOGGING "Enables obs-ffmpeg logging" OFF)
-# Not here: the native SRT/RIST streaming output (and the librist / libsrt it
-# needed) and the media source (with shared/media-playback). Harpia records
-# files; it neither streams nor plays media through libobs. Nor its HLS,
-# MPEG-TS and replay-buffer outputs, or the OpenH264 encoder: Harpia records
-# with ffmpeg_muxer / ffmpeg_output and the hardware encoders or x264. The
-# legacy FFmpeg NVENC encoder (obs-nvenc registers the ffmpeg_nvenc ids now)
-# and the Opus/PCM/ALAC/FLAC audio encoders are gone too: audio is AAC.
+# Harpia uses ffmpeg_muxer for encoded recording files and ffmpeg_output
+# for GIFs. Audio is AAC. The obs-nvenc plugin provides the ffmpeg_nvenc IDs.
 
 include(cmake/dependencies.cmake)
 
@@ -28,7 +23,6 @@ target_sources(
     obs-ffmpeg-compat.h
     obs-ffmpeg-formats.h
     obs-ffmpeg-mux.c
-    obs-ffmpeg-mux.h
     obs-ffmpeg-output.c
     obs-ffmpeg-output.h
     obs-ffmpeg-video-encoders.c
@@ -50,12 +44,10 @@ target_link_libraries(
     FFmpeg::avcodec
     FFmpeg::avfilter
     FFmpeg::avformat
-    FFmpeg::avdevice
     FFmpeg::avutil
     FFmpeg::swscale
     FFmpeg::swresample
     $<$<PLATFORM_ID:Windows>:OBS::w32-pthreads>
-    $<$<PLATFORM_ID:Windows>:ws2_32>
     $<$<PLATFORM_ID:Linux,FreeBSD,OpenBSD>:Libva::va>
     $<$<PLATFORM_ID:Linux,FreeBSD,OpenBSD>:Libva::drm>
     $<$<PLATFORM_ID:Linux,FreeBSD,OpenBSD>:Libpci::pci>

@@ -1,6 +1,6 @@
 # Harpia Recorder and Editor
 
-A screen recorder and video editor for Windows, built directly on **libobs** —
+A screen recorder and video editor built directly on **libobs** —
 the capture and encoding core of OBS Studio — with its own Qt 6 interface.
 Inspired by PowerRec: one click to record a monitor, a region or a window, then
 trim, cut or fully edit the result and export it, without leaving the app.
@@ -116,19 +116,21 @@ Three modes, each one step up from the last:
   - **Add → Add from Library…** opens your recorded videos beside the current
     project. Drag a recording onto a timeline lane, or double-click to add it
     at the playhead;
-  - **Add → XA1 Audio…** opens the live Servidor XA1 catalog in the Sources
-    panel. Search by name or folder and open **Filters** to narrow by file
-    name, path, extension, duration range, or XA1 player support. **Order by**
-    sorts by name, duration, or path in either direction. **Preview** streams up
-    to 15 seconds from the XA1. Click **Add at Playhead** or drag the sound to an audio lane.
+  - When XA1 is enabled, **Add → XA1 Audio…** opens the live Servidor XA1
+    catalog in the Sources panel. Search by name or folder and open **Filters**
+    to narrow by file name, path, extension, duration range, or XA1 player support.
+    **Order by** sorts by name, duration, or path in either direction. Select **Favorites**
+    there to browse sounds starred on the XA1, newest favorites first.
+    **Preview** streams up to 15 seconds from the XA1. Click **Add at Playhead**
+    or drag the sound to an audio lane.
     Use **Sound library… → Add from XA1…** to save a reusable sound, or
     **Browse XA1 Audio…** when choosing a sound for a rule or component.
-    In **Connection…**, select the XA1 device certificate or current LAN CA,
-    and enter the server password if enabled. **Automatically find XA1** uses
-    the local ADB Master discovery service on port 3000. Start ADB Master with
-    `iniciar-adb-master.cmd`. Harpia connects when it finds one trusted XA1 and
-    remembers its device key so it can reconnect when the IP changes. When
-    multiple devices appear, enter your phone's HTTPS address to select it.
+    **Automatically find XA1** tries the local USB bridge at
+    `http://127.0.0.1:8766` when the phone is connected by cable. For Wi-Fi,
+    start `iniciar-adb-master.cmd` and select the device certificate or current
+    LAN CA in **Connection…**. Harpia remembers the device key for Wi-Fi
+    reconnection when the IP changes. Enter the server password in
+    **Connection…** if one is enabled.
     Turn off automatic discovery to use a fixed address. On Windows, Harpia
     protects the saved password with your Windows account.
     If a request fails, use **Copy error details** for a report with the
@@ -202,8 +204,8 @@ Three modes, each one step up from the last:
   - **subtitles from speech** (OpenAI transcription; the API key is kept with
     Windows DPAPI, never in project files);
   - **voiceover** recording with countdown and play-along;
-  - images pasted from the clipboard, **video from a URL** (yt-dlp, when
-    installed), proxy media for heavy sources;
+  - images pasted from the clipboard, **video from a URL** (requires the
+    yt-dlp integration and an installed copy of yt-dlp), proxy media for heavy sources;
   - an **editing console** — a line of JavaScript against the timeline;
   - undo/redo for every edit, including selection.
 - **Projects** save and open with every setting, and autosave. **File → New project**
@@ -392,6 +394,39 @@ cmake --build build_x64 --config RelWithDebInfo --target harpia-recorder
 
 The binary lands at `build_x64\rundir\RelWithDebInfo\bin\64bit\harpia.exe`.
 
+### Building without XA1
+
+XA1 is enabled by default. Run this from the repository root to build without
+the XA1 audio catalog, previews, and imports.
+
+```powershell
+.\harpia\scripts\Build-Harpia.ps1 -WithoutXa1
+```
+
+The executable lands at `build_x64_no_xa1\rundir\RelWithDebInfo\bin\64bit\harpia.exe`.
+Add `-Package` to assemble `build_x64_no_xa1\dist\Harpia` for distribution.
+For direct CMake builds, pass `-DENABLE_HARPIA_XA1=OFF` at configure time.
+Projects and sound library entries can still use previously imported XA1
+sounds wherever the local audio files are available.
+
+### Building without yt-dlp
+
+The yt-dlp integration is enabled by default and uses an external copy of yt-dlp.
+To leave the integration out of a Windows build, run this from the repository root:
+
+```powershell
+.\harpia\scripts\Build-Harpia.ps1 -WithoutYtDlp
+```
+
+The executable lands at `build_x64_no_ytdlp\rundir\RelWithDebInfo\bin\64bit\harpia.exe`.
+Add `-Package` to assemble `build_x64_no_ytdlp\dist\Harpia` for distribution.
+Use `-WithoutXa1 -WithoutYtDlp` together to build in `build_x64_no_xa1_no_ytdlp`.
+For direct CMake builds, pass `-DENABLE_HARPIA_YTDLP=OFF` at configure time.
+
+This removes **Add → Video from URL** and **Settings → Downloads**.
+Pasting direct links to media files still works, and projects can still use
+previously downloaded files at their saved locations.
+
 ### Making a distributable
 
 ```powershell
@@ -446,13 +481,31 @@ plugins are looked for.
 
 ### Other platforms
 
-The recorder has Linux and macOS code paths (capture, audio, idle detection),
-but Windows is the platform it is developed and tested on. Some features are
-Windows-only for now — window picking, click ripples, global hotkeys.
+The recorder also has Linux capture paths. Window picking, click ripples, and
+global hotkeys are Windows features.
 
-See [macOS readiness](MACOS_READINESS.md) for the confirmed recording and
-packaging gaps, implementation order and native validation needed for a Mac
-release.
+## Building on macOS
+
+Harpia targets macOS 13 or newer. Building requires CMake 3.28 or newer and
+Xcode with the macOS 26.5 SDK or newer. The build downloads the pinned OBS and
+Qt dependencies and assembles a signed application bundle.
+
+```sh
+cmake --preset macos
+cmake --build --preset macos
+open build_macos/rundir/RelWithDebInfo/Harpia.app
+```
+
+On the first recording, allow Harpia in System Settings › Privacy & Security
+› Screen Recording (called Screen & System Audio Recording on newer macOS
+versions). Harpia requests microphone and camera access when the selected
+preset uses them. Select H.264 for a software encoder and turn on PC Audio
+to record the system mix.
+
+The default bundle uses ad-hoc signing for local use. Use the same signing
+identity across builds if macOS asks for permission again after an update.
+See [macOS readiness](MACOS_READINESS.md) for native verification and platform
+features still in development.
 
 ## Tests
 

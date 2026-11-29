@@ -106,6 +106,7 @@ signals:
 	// Every one of these means "do this to every selected clip".
 	void propertyEdited(const QString &typeId, int ordinal, const QString &key,
 			    const QVariant &value);
+	void propertiesEdited(const QString &typeId, int ordinal, const PropBag &values);
 	void pinnedEdited(const QString &typeId, const QString &key, double value);
 	void componentAdded(const QString &typeId);
 	void componentRemoved(const QString &typeId, int ordinal);

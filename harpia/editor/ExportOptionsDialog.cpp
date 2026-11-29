@@ -7,6 +7,7 @@
 #include "EditorFileDialog.hpp"
 
 #include "ExportEstimate.hpp"
+#include "../ui/InfoHint.hpp"
 #include "../ui/UiText.hpp"
 
 #include <QCheckBox>
@@ -485,12 +486,6 @@ QString mmss(qint64 ms)
 
 void ExportOptionsDialog::buildSeparateNames(QVBoxLayout *layout)
 {
-	auto *hint = new QLabel(QStringLiteral(
-		"One file per selected video, image or text clip, using its full trimmed duration and linked audio. "
-		"Other layers, background audio and separate voiceover are excluded. The project end marker does not limit these files. "
-		"Quality settings on the left apply to every file. Files go into a new folder named after the shared clip name."), this);
-	hint->setWordWrap(true);
-	layout->addWidget(hint);
 	separateTable_ = new QTableWidget(ctx_.separateClips.size(), 4, this);
 	separateTable_->setObjectName(QStringLiteral("separateClipNames"));
 	separateTable_->setHorizontalHeaderLabels({QStringLiteral("Clip"), QStringLiteral("Timeline range"),
@@ -519,7 +514,13 @@ void ExportOptionsDialog::buildSeparateNames(QVBoxLayout *layout)
 	auto *apply = new QPushButton(QStringLiteral("Apply shared name to all clips"), this);
 	apply->setObjectName(QStringLiteral("applySeparateNames"));
 	connect(apply, &QPushButton::clicked, this, [this]() { updateSeparateNames(true); refresh(); });
-	layout->addWidget(apply);
+	auto *namesRow = new QHBoxLayout;
+	namesRow->addWidget(apply, 1);
+	namesRow->addWidget(questionHelp(QStringLiteral("Separate clip export help"), QStringLiteral(
+		"<p>One file per selected video, image or text clip, using its full trimmed duration and linked audio. "
+		"Other layers, background audio and separate voiceover are excluded. The project end marker does not limit these files.</p>"
+		"<p>Quality settings on the left apply to every file. Files go into a new folder named after the shared clip name.</p>"), this));
+	layout->addLayout(namesRow);
 	separateError_ = new QLabel(this);
 	separateError_->setObjectName(QStringLiteral("separateNamesError"));
 	separateError_->setWordWrap(true);
@@ -594,22 +595,6 @@ void ExportOptionsDialog::buildBatchTab()
 	// Random texts and Random clips).
 	const bool variants = hasVariations();
 	const auto population = variation_sampling::count(variationSizes());
-	auto *hint = new QLabel(
-		variants
-			? QStringLiteral(
-				  "Every version is the whole video with only the Random texts and Random "
-				  "clips changed: one file per combination of their options, in a new folder under the "
-				  "folder chosen on the Single video tab, with that tab's format, quality, "
-				  "size and audio. Choose Random selection to export only the number you pick, "
-				  "without repeating a combination. Linked Random Clip copies use different source moments "
-				  "within each video. Repeated video/start choices count once, using the first choice's XY.")
-			: QStringLiteral("Each cut becomes its own file, in a new folder under the folder chosen on "
-					 "the Single video tab, with that tab's format, quality, size, crop and "
-					 "audio. Each cut keeps its own speed."),
-		page);
-	hint->setWordWrap(true);
-	hint->setStyleSheet(QStringLiteral("color:#9a9fa8;"));
-	v->addWidget(hint);
 	if (variants) {
 		if (!ctx_.variantError.isEmpty()) {
 			auto *error = new QLabel(ctx_.variantError, page);
@@ -693,6 +678,19 @@ void ExportOptionsDialog::buildBatchTab()
 	row->addWidget(none);
 	batchCount_ = new QLabel(page);
 	row->addWidget(batchCount_, 1);
+	row->addWidget(questionHelp(variants ? QStringLiteral("Variation export help") : QStringLiteral("Cut export help"),
+		variants
+			? QStringLiteral(
+				  "<p>Every version is the whole video with only the Random texts and Random clips changed. "
+				  "Each combination gets its own file in a new folder under the folder chosen on Single video, "
+				  "using that tab's format, quality, size and audio.</p>"
+				  "<p>Choose Random selection to export the number you pick without repeating a combination. "
+				  "Linked Random Clip copies use different source moments within each video. Repeated video/start "
+				  "choices count once, using the first choice's XY.</p>")
+			: QStringLiteral(
+				  "<p>Each cut becomes its own file in a new folder under the folder chosen on Single video. "
+				  "It uses that tab's format, quality, size, crop and audio. Each cut keeps its own speed.</p>"),
+		page));
 	v->addLayout(row);
 
 	auto *form = new QFormLayout;
@@ -822,7 +820,13 @@ void ExportOptionsDialog::buildCoverOptions(QVBoxLayout *layout, CoverControls &
 	c.firstFrame->setObjectName(key + QStringLiteral("FirstFrame"));
 	c.firstFrame->setToolTip(QStringLiteral(
 		"For galleries that ignore embedded covers. Replaces only the first frame; no extra card, duration or audio change."));
-	form->addRow(c.firstFrame);
+	auto *firstFrameRow = new QHBoxLayout;
+	firstFrameRow->addWidget(c.firstFrame);
+	firstFrameRow->addWidget(questionHelp(QStringLiteral("Numbered cover help"), QStringLiteral(
+		"<p>Windows and iPhone galleries may choose their own video frame. Enable the first-frame option "
+		"to use the cover as the first frame as well as the thumbnail.</p>"), c.details));
+	firstFrameRow->addStretch(1);
+	form->addRow(firstFrameRow);
 	row->addLayout(form, 1);
 	c.preview = new QLabel(c.details);
 	c.preview->setObjectName(key + QStringLiteral("Preview"));
@@ -833,9 +837,9 @@ void ExportOptionsDialog::buildCoverOptions(QVBoxLayout *layout, CoverControls &
 		"Preview over the current editor frame. Each exported cover uses a frame from that version's own finished video."));
 	row->addWidget(c.preview);
 	outer->addWidget(c.details);
-	c.hint = new QLabel(c.box);
-	c.hint->setWordWrap(true);
-	outer->addWidget(c.hint);
+	c.warning = new QLabel(c.box);
+	c.warning->setWordWrap(true);
+	outer->addWidget(c.warning);
 	layout->addWidget(c.box);
 	connect(c.box, &QGroupBox::toggled, this, &ExportOptionsDialog::refresh);
 	for (auto *edit : {c.prefix, c.suffix}) {
@@ -897,20 +901,20 @@ void ExportOptionsDialog::refreshCoverOptions(CoverControls &c)
 	}
 	const bool supported = format() == ClipExporter::Format::Mp4;
 	c.details->setVisible(c.box->isChecked());
-	c.hint->setVisible(c.box->isChecked());
 	c.details->setEnabled(supported);
 	c.start->setEnabled(c.number->isChecked());
 	c.digits->setEnabled(c.number->isChecked());
 	const auto settings = readCoverOptions(c);
 	const QString label = settings.textFor(1);
-	c.hint->setText(
+	const QString warning =
 		!supported
 			? QStringLiteral(
 				  "Numbered covers require MP4. Choose it on the Single video tab, or turn this option off.")
 		: settings.enabled && label.trimmed().isEmpty()
 			? QStringLiteral("Enter text or enable numbering.")
-			: QStringLiteral(
-				  "Cover only. Windows and iPhone galleries may choose their own video frame; the first-frame option is an optional fallback."));
+			: QString();
+	c.warning->setText(warning);
+	c.warning->setVisible(c.box->isChecked() && !warning.isEmpty());
 	QSize size = outputSize().isEmpty() ? ctx_.sourceSize : outputSize();
 	if (size.isEmpty()) {
 		size = QSize(320, 180);
@@ -932,29 +936,24 @@ void ExportOptionsDialog::buildSparkTab()
 {
 	auto *page = new QWidget(this);
 	auto *layout = new QVBoxLayout(page);
-	auto *hint = new QLabel(
-		QStringLiteral(
-			"Spark shuffles all the footage into unique orders, including clips after the end marker. "
-			"Each video stops at the end marker, so whatever lands past it is cut; without an end marker, "
-			"videos run the whole length. Starred favorites go where you choose below, and a video leaves "
-			"out the favorites it does not pick. A clip marked Must include is always one of them; an "
-			"Opening clip starts every video, and several take turns. Mark clips from the clip menu, "
-			"under Organize. Groups and linked media stay together. "
-			"Each Random Clip independently picks one option per video, keeping its source time and framing. "
-			"These choices increase the unique-video count alongside footage orders. "
-			"Each Random Text picks one option per video, without exporting all text combinations. "
-			"Text choices do not increase the video count. Background sound and separate text keep their times. "
-			"The editor stays unchanged. "
-			"Format, quality, size, frame rate, folder and audio come from Single video."),
-		page);
-	hint->setWordWrap(true);
-	layout->addWidget(hint);
 	auto *form = new QFormLayout;
 	sparkRequested_ = new QSpinBox(page);
 	sparkRequested_->setObjectName(QStringLiteral("sparkRequested"));
 	sparkRequested_->setRange(1, spark::kMaxExports);
 	sparkRequested_->setValue(10);
-	form->addRow(QStringLiteral("Videos requested"), sparkRequested_);
+	auto *requestRow = new QHBoxLayout;
+	requestRow->addWidget(sparkRequested_, 1);
+	requestRow->addWidget(questionHelp(QStringLiteral("Spark export help"), QStringLiteral(
+		"<p>Spark shuffles all the footage into unique orders, including clips after the end marker. Each video "
+		"stops at the end marker, or runs the full length when there is no marker.</p>"
+		"<p>Set how many starred favorites to use and where they go. Each video includes the favorites it picks "
+		"and any clips marked Must include. Opening clips start the video and take turns when there are several. "
+		"Mark clips under Organize in the clip menu. Groups and linked media stay together.</p>"
+		"<p>Each Random Clip independently picks one option per video and keeps its source time and framing. These choices "
+		"increase the number of unique videos. Each Random Text picks one option per video. Text choices leave "
+		"the video count unchanged. Background sound and separate text keep their times.</p>"
+		"<p>The editor stays unchanged. Format, quality, size, frame rate, folder and audio come from Single video.</p>"), page));
+	form->addRow(QStringLiteral("Videos requested"), requestRow);
 
 	// How the favorites are used: how many in each video, and where.
 	const TlSparkSettings &st = ctx_.sparkSettings;

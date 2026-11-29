@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>${MACOSX_BUNDLE_EXECUTABLE_NAME}</string>
+	<key>CFBundleIdentifier</key>
+	<string>${MACOSX_BUNDLE_GUI_IDENTIFIER}</string>
+	<key>CFBundleName</key>
+	<string>Harpia</string>
+	<key>CFBundleDisplayName</key>
+	<string>Harpia Recorder and Editor</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>${MACOSX_BUNDLE_SHORT_VERSION_STRING}</string>
+	<key>CFBundleVersion</key>
+	<string>${MACOSX_BUNDLE_BUNDLE_VERSION}</string>
+	<key>CFBundleIconFile</key>
+	<string>harpia.icns</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>${HARPIA_MACOS_MINIMUM_VERSION}</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Harpia records sound from the microphones you select.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Harpia records and previews your webcam when you enable it.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Harpia records system audio when you enable PC Audio.</string>
+</dict>
+</plist>

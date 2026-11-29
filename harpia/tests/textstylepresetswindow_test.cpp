@@ -7,6 +7,7 @@
 #include "editor/timeline/TimelineView.hpp"
 
 #include <QApplication>
+#include <QButtonGroup>
 #include <QComboBox>
 #include <QDir>
 #include <QElapsedTimer>
@@ -246,6 +247,25 @@ int main(int argc, char **argv)
 	check(combo->currentData().toString() == QStringLiteral("saved/Instagram Classic") && remove->isEnabled(),
 	      "the saved style retains its identity and can be deleted");
 	check(readFile(path) == originalFile, "applying built-in and saved looks does not rewrite the custom style file");
+
+	if (auto *alignment = window.findChild<QButtonGroup *>(QStringLiteral("textVerticalAlignment"))) {
+		const TimelineModel manual = timeline->model();
+		check(alignment->checkedId() == TlTextAlignManual, "the alignment row starts in manual mode");
+		alignment->button(TlTextAlignTop)->click();
+		TimelineModel top = manual;
+		top.tracks[0].clips[0].text.verticalAlign = TlTextAlignTop;
+		check(timeline->model() == top, "the top button aligns the chosen clip without rewriting its pose or keys");
+		alignment->button(TlTextAlignBottom)->click();
+		check(timeline->model().tracks[0].clips[0].text.verticalAlign == TlTextAlignBottom,
+		      "the bottom button updates the alignment");
+		QMetaObject::invokeMethod(&window, "undo", Qt::DirectConnection);
+		check(timeline->model() == top && alignment->checkedId() == TlTextAlignTop,
+		      "Undo restores the previous alignment and button selection");
+		alignment->button(TlTextAlignManual)->click();
+		check(timeline->model() == manual, "the manual button restores the original authored position");
+	} else {
+		check(false, "the text Inspector exposes the vertical alignment row");
+	}
 
 	choose(combo, QStringLiteral("builtin/youtube-bold"));
 	const DialogResult savedCopy = runDialog([&]() { save->click(); }, [](QWidget *widget) {

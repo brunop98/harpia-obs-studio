@@ -61,10 +61,12 @@ public:
 	// atempo), matching a clip played faster. Returns true on success.
 	static bool decodeToWav(const QString &inPath, const QString &outWav, double speed = 1.0);
 
+#ifdef HARPIA_HAVE_XA1
 	// Deliver stereo float blocks at 48 kHz from an already opened media input.
 	// Returning false from the callback stops decoding.
 	static void decodePreview(AVIOContext &input, qint64 maxMs,
 				  const std::function<bool(const float *, size_t)> &consume);
+#endif
 
 	// Exposed for unit testing: apply gain + shaped fades to one take and add it
 	// into `mix` (interleaved stereo) at `startFrame`; and build the ducking gain

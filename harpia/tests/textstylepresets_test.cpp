@@ -135,6 +135,17 @@ int main(int argc, char **argv)
 		      "an unknown or malformed background mode safely falls back to the legacy rectangle");
 	}
 
+	fitted.verticalAlign = TlTextAlignBottom;
+	QJsonObject aligned = textStyleToJson(fitted);
+	applyTextStyleFromJson(aligned, restored);
+	check(restored == fitted, "vertical alignment survives a style or project round trip");
+	aligned.remove(QStringLiteral("verticalAlign"));
+	applyTextStyleFromJson(aligned, restored);
+	check(restored.verticalAlign == TlTextAlignManual, "legacy styles keep the authored vertical position");
+	aligned.insert(QStringLiteral("verticalAlign"), 99);
+	applyTextStyleFromJson(aligned, restored);
+	check(restored.verticalAlign == TlTextAlignManual, "an unsupported alignment falls back to manual placement");
+
 	std::printf("\n%d failures\n", failures);
 	return failures ? 1 : 0;
 }

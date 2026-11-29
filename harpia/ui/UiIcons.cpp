@@ -199,6 +199,42 @@ void drawShape(QPainter &p, Glyph g, const QRectF &box, const QColor &c)
 		p.drawPath(s);
 		break;
 	}
+
+	case Glyph::AlignLeft:
+	case Glyph::AlignCentre:
+	case Glyph::AlignRight: {
+		int row = 0;
+		for (double width : {0.68, 0.42, 0.68, 0.48}) {
+			const double y = 0.23 + 0.18 * row++;
+			const double x = g == Glyph::AlignLeft  ? 0.16
+					 : g == Glyph::AlignRight ? 0.84 - width
+								 : (1.0 - width) / 2;
+			p.drawLine(u(x, y), u(x + width, y));
+		}
+		break;
+	}
+	case Glyph::AlignTop:
+	case Glyph::AlignMiddle:
+	case Glyph::AlignBottom: {
+		const double y = g == Glyph::AlignTop ? 0.20 : g == Glyph::AlignBottom ? 0.80 : 0.50;
+		p.drawLine(u(0.13, y), u(0.87, y));
+		if (g != Glyph::AlignTop) {
+			p.drawLine(u(0.28, y - 0.16), u(0.72, y - 0.16));
+			p.drawLine(u(0.35, y - 0.32), u(0.65, y - 0.32));
+		}
+		if (g != Glyph::AlignBottom) {
+			p.drawLine(u(0.28, y + 0.16), u(0.72, y + 0.16));
+			p.drawLine(u(0.35, y + 0.32), u(0.65, y + 0.32));
+		}
+		break;
+	}
+	case Glyph::AlignManual:
+		p.drawLine(u(0.50, 0.16), u(0.50, 0.84));
+		p.drawLine(u(0.50, 0.16), u(0.30, 0.36));
+		p.drawLine(u(0.50, 0.16), u(0.70, 0.36));
+		p.drawLine(u(0.50, 0.84), u(0.30, 0.64));
+		p.drawLine(u(0.50, 0.84), u(0.70, 0.64));
+		break;
 	}
 }
 

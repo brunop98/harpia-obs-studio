@@ -1,5 +1,6 @@
 #include "InspectorSection.hpp"
 
+#include "ui/InfoHint.hpp"
 #include "ui/UiIcons.hpp"
 
 #include <QPainter>
@@ -71,6 +72,16 @@ void InspectorSection::setTitle(const QString &title)
 {
 	title_ = title;
 	head_->setText(title_);
+}
+
+void InspectorSection::addHeaderHelp(const QString &text)
+{
+	// The button's size hint includes both side insets. Leave a small gap after the title.
+	const int helpLeft = head_->sizeHint().width() - kHeaderInset + 4;
+	auto *layout = new QHBoxLayout(head_);
+	layout->setContentsMargins(helpLeft, 0, 0, 0);
+	layout->addWidget(questionHelp(tr("%1 help").arg(title_), text, head_), 0, Qt::AlignVCenter);
+	layout->addStretch();
 }
 
 void InspectorSection::setExpanded(bool on)

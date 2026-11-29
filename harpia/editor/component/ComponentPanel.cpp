@@ -18,6 +18,7 @@
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QPushButton>
 #include <QVBoxLayout>
@@ -29,6 +30,11 @@ namespace harpia {
 // One component's widgets. Kept so pushValues() can update them in place rather
 // than rebuilding and stealing the focus from whoever is typing.
 struct ComponentPanel::Row {
+	struct HexField {
+		QLineEdit *input;
+		QStringList keys; // either one color property or the three legacy HSV properties
+	};
+
 	QFrame *box = nullptr;
 	QCheckBox *enabled = nullptr;
 	QString typeId;
@@ -38,6 +44,7 @@ struct ComponentPanel::Row {
 	QVector<ParamSlider *> sliders; // null for a non-float property
 	QVector<QCheckBox *> checks;    // null for a non-bool property
 	QVector<QPushButton *> swatches; // null for a non-colour property
+	QVector<HexField> hexFields;
 	QVector<QComboBox *> combos;     // null for a non-choice property
 	QVector<QPushButton *> keyBtns;
 	QVector<QLabel *> labels;
@@ -47,6 +54,11 @@ struct ComponentPanel::Row {
 };
 
 namespace {
+
+QColor propertyColor(const QVariant &value)
+{
+	return value.canConvert<QColor>() ? value.value<QColor>() : QColor::fromRgba(QRgb(value.toUInt()));
+}
 
 // Paint a swatch button with the colour it stands for, and remember that colour
 // on the widget so the picker can open on it. A mixed selection -- two clips
@@ -60,13 +72,30 @@ void setSwatchColor(QPushButton *b, const ComponentPanel::Mixed &m)
 		paintMixedSwatch(b);
 		return;
 	}
-	const QColor c = m.value.canConvert<QColor>()
-				 ? m.value.value<QColor>()
-				 : QColor::fromRgba(QRgb(quint32(m.value.toUInt())));
+	const QColor c = propertyColor(m.value);
 	// No hex on the face: these rows are narrow and already labelled. (A
 	// chequer under a translucent colour would be better still, but the panel
 	// is dark and flat and that is one more thing to keep in step with it.)
 	paintColorSwatch(b, c, /*showHex=*/false);
+}
+
+QColor hexFieldColor(const QMap<QString, ComponentPanel::Mixed> &values, const QStringList &keys)
+{
+	for (const QString &key : keys) {
+		const auto value = values.constFind(key);
+		if (value == values.cend() || value->mixed)
+			return {};
+	}
+	if (keys.size() == 1)
+		return propertyColor(values.value(keys.front()).value);
+	const auto channel = [&](int index) { return std::clamp(values.value(keys[index]).value.toFloat(), 0.0f, 1.0f); };
+	return QColor::fromHsvF(channel(0), channel(1), channel(2));
+}
+
+QString hexColorText(const QColor &color)
+{
+	return color.isValid() ? color.name(color.alpha() == 255 ? QColor::HexRgb : QColor::HexArgb).toUpper()
+			       : QString();
 }
 
 // How wide a property's name may get before it wraps. Narrow on purpose: the
@@ -181,11 +210,13 @@ bool ComponentPanel::shapeChanged(const View &next) const
 		if (a.typeId != b.typeId || a.ordinal != b.ordinal || a.keyedHere != b.keyedHere ||
 		    a.actionLabels != b.actionLabels ||
 		    a.enabled.mixed != b.enabled.mixed || a.inMs.mixed != b.inMs.mixed ||
-		    a.outMs.mixed != b.outMs.mixed)
+		    a.outMs.mixed != b.outMs.mixed || a.values.size() != b.values.size())
 			return true;
-		for (auto it = a.values.cbegin(); it != a.values.cend(); ++it)
-			if (it->mixed != b.values.value(it.key()).mixed)
+		for (auto it = a.values.cbegin(); it != a.values.cend(); ++it) {
+			const auto previous = b.values.constFind(it.key());
+			if (previous == b.values.cend() || it->mixed != previous->mixed)
 				return true;
+		}
 	}
 	return false;
 }
@@ -325,6 +356,62 @@ ComponentPanel::Row *ComponentPanel::makeRow(const QString &typeId, int ordinal,
 		form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
 		form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
 		form->setVerticalSpacing(3);
+		const bool solid = typeId == QLatin1String("harpia.shader.solid");
+		const bool gradient = typeId == QLatin1String("harpia.shader.gradient");
+		const auto makeHexInput = [this, row, typeId, ordinal](const QString &label, const QStringList &keys) {
+			auto *input = new QLineEdit(row->box);
+			input->setObjectName(QStringLiteral("componentHexColor_") + keys.front());
+			input->setAccessibleName(label);
+			input->setFixedHeight(20);
+			input->setMaximumWidth(112);
+			input->setToolTip(keys.size() == 1 ? QStringLiteral("Enter #RRGGBB or #AARRGGBB (alpha first).")
+						   : QStringLiteral("Enter #RRGGBB to set hue, saturation and brightness."));
+			row->hexFields.append({input, keys});
+			connect(input, &QLineEdit::editingFinished, this, [this, input, typeId, ordinal, keys]() {
+				if (syncing_ || previewing_ || !input->isModified())
+					return;
+				QString text = input->text().trimmed();
+				if (!text.startsWith(QLatin1Char('#')))
+					text.prepend(QLatin1Char('#'));
+				const QString current = input->property("modelHexColor").toString();
+				input->setText(current);
+				input->setModified(false);
+				const bool rgbProperty = keys.size() == 1;
+				if (text.size() != 7 && !(rgbProperty && text.size() == 9))
+					return;
+				const QColor color = QColor::fromString(text);
+				if (!color.isValid() || hexColorText(color) == current)
+					return;
+				if (rgbProperty) {
+					emit propertiesEdited(typeId, ordinal, {{keys.front(), color}});
+				} else {
+					emit propertiesEdited(typeId, ordinal, {{keys[0], std::max(0.0f, color.hsvHueF())},
+								 {keys[1], color.hsvSaturationF()}, {keys[2], color.valueF()}});
+				}
+			});
+			return input;
+		};
+		const auto addLegacyHex = [&](const QString &label, const QString &suffix) {
+			const PropDef *color = defFor(*type, QStringLiteral("uColor") + suffix);
+			if (color && color->type == PropType::Color && !color->hidden)
+				return;
+			const QStringList keys{QStringLiteral("uHue") + suffix, QStringLiteral("uSat") + suffix,
+					       QStringLiteral("uVal") + suffix};
+			for (const QString &key : keys) {
+				const PropDef *def = defFor(*type, key);
+				if (!def || def->type != PropType::Float)
+					return;
+			}
+			auto *caption = new QLabel(label, row->box);
+			caption->setStyleSheet(QStringLiteral("border:none; font-size:%1px; color:#c8ccd4;").arg(uiCaptionPx()));
+			form->addRow(caption, makeHexInput(label, keys));
+		};
+		if (solid)
+			addLegacyHex(QStringLiteral("Color hex"), QString());
+		if (gradient) {
+			addLegacyHex(QStringLiteral("Color A hex"), QStringLiteral("A"));
+			addLegacyHex(QStringLiteral("Color B hex"), QStringLiteral("B"));
+		}
 		for (const PropDef &d : type->props) {
 			if (d.hidden)
 				continue;
@@ -473,6 +560,8 @@ ComponentPanel::Row *ComponentPanel::makeRow(const QString &typeId, int ordinal,
 			ch->setContentsMargins(0, 0, 0, 0);
 			ch->setSpacing(3);
 			ch->addWidget(control, 1);
+			if (swatch && (solid || gradient))
+				ch->addWidget(makeHexInput(d.label + QStringLiteral(" hex"), {d.key}));
 			if (kb)
 				ch->addWidget(kb);
 
@@ -629,6 +718,8 @@ ComponentPanel::Row *ComponentPanel::makeRow(const QString &typeId, int ordinal,
 void ComponentPanel::rebuild()
 {
 	for (Row *r : rows_) {
+		for (const Row::HexField &field : r->hexFields)
+			field.input->blockSignals(true);
 		// Orphan it BEFORE queueing the delete. A rebuild is usually triggered
 		// from inside one of these widgets' own signals, so it cannot be
 		// deleted outright -- but a deleteLater'd widget stays a child until
@@ -693,6 +784,8 @@ void ComponentPanel::applyPreviewStyle()
 		for (QPushButton *b : r->swatches)
 			if (b)
 				b->setEnabled(!previewing_);
+		for (const Row::HexField &field : r->hexFields)
+			field.input->setReadOnly(previewing_);
 		for (QComboBox *c : r->combos)
 			if (c)
 				c->setEnabled(!previewing_);
@@ -730,6 +823,15 @@ void ComponentPanel::pushValues()
 		};
 		pushTime(r->inMs, inMs);
 		pushTime(r->outMs, outMs);
+		for (const Row::HexField &field : r->hexFields) {
+			const QString text = hexColorText(hexFieldColor(values, field.keys));
+			field.input->setProperty("modelHexColor", text);
+			if (!field.input->hasFocus() || !field.input->isModified()) {
+				field.input->setPlaceholderText(text.isEmpty() ? QStringLiteral("—") : QString());
+				if (field.input->text() != text)
+					field.input->setText(text);
+			}
+		}
 		for (int i = 0; i < r->keys.size(); ++i) {
 			const Mixed m = values.value(r->keys[i]);
 			if (r->sliders[i]) {

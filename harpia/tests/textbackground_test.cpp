@@ -67,6 +67,18 @@ QPair<int, int> rowBounds(const QImage &image, int y)
 	return {left, right};
 }
 
+QPair<int, int> paintedRows(const QImage &image)
+{
+	int top = image.height(), bottom = -1;
+	for (int y = 0; y < image.height(); ++y) {
+		if (rowBounds(image, y).second >= 0) {
+			top = std::min(top, y);
+			bottom = y;
+		}
+	}
+	return {top, bottom};
+}
+
 bool coveredByNaturalSize(const TlText &text, const QImage &image)
 {
 	const QSize natural = TimelineCompositor::textNaturalSize(text, image.size());
@@ -195,6 +207,42 @@ int main(int argc, char **argv)
 	const QImage turn = render(text, QSize(1024, 1080), false, rotated);
 	check(alphaAt(turn, int(std::lround(512.0 - height / 2.0)), 540) > 120,
 	      "the joined background follows the caption's rotation");
+
+	TlText aligned = text;
+	aligned.boxShape = TlTextBoxRectangle;
+	aligned.boxRadius = 0;
+	TlTransform placed;
+	placed.posX = 0.4;
+	placed.posY = 0.7;
+	const QSize canvas(800, 600);
+	const auto frameRows = [&](int mode) {
+		aligned.verticalAlign = mode;
+		const auto cached = paintedRows(render(aligned, canvas, false, placed));
+		const auto direct = paintedRows(render(aligned, canvas, true, placed));
+		// The sprite path rounds to its subpixel cache grid before painting.
+		check(cached.second >= cached.first && std::abs(cached.first - direct.first) <= 1 &&
+		      std::abs(cached.second - direct.second) <= 1,
+		      "direct and cached rendering place the block within a pixel of one another");
+		return cached;
+	};
+	const auto manual = frameRows(TlTextAlignManual);
+	const auto top = frameRows(TlTextAlignTop);
+	const auto middle = frameRows(TlTextAlignMiddle);
+	const auto bottom = frameRows(TlTextAlignBottom);
+	check(std::abs((manual.first + manual.second + 1) / 2.0 - canvas.height() * placed.posY) <= 1,
+	      "manual placement uses the authored vertical position");
+	check(top.first == 0 && bottom.second == canvas.height() - 1 &&
+	      std::abs(middle.first + middle.second + 1 - canvas.height()) <= 1,
+	      "top, middle and bottom align the entire background and text block to the frame");
+	aligned.text += QStringLiteral("\nMore text");
+	placed.scale = 1.5;
+	const auto taller = frameRows(TlTextAlignBottom);
+	check(taller.first < bottom.first && taller.second == bottom.second,
+	      "a longer or larger caption grows upward while its bottom stays aligned");
+	check(std::abs(TimelineCompositor::textRectOnCanvas(aligned, placed, canvas).bottom() - canvas.height()) < 1,
+	      "the selection rectangle follows the aligned caption");
+	placed.rotation = 90;
+	check(frameRows(TlTextAlignTop).first <= 1, "top alignment accounts for the rotated text block");
 
 	if (argc > 1) {
 		QDir output(QString::fromLocal8Bit(argv[1]));

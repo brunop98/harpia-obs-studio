@@ -12,6 +12,8 @@
 
 #include <QLabel>
 #include <QString>
+#include <QToolButton>
+#include <QToolTip>
 
 namespace harpia {
 
@@ -25,6 +27,25 @@ inline QLabel *infoHint(const QString &text, QWidget *parent = nullptr)
 	l->setFixedWidth(18);
 	l->setAlignment(Qt::AlignCenter);
 	return l;
+}
+
+inline QToolButton *questionHelp(const QString &accessibleName, const QString &text, QWidget *parent)
+{
+	auto *help = new QToolButton(parent);
+	help->setText(QStringLiteral("?"));
+	help->setAccessibleName(accessibleName);
+	help->setToolTip(text);
+	help->setCursor(Qt::PointingHandCursor);
+	help->setFocusPolicy(Qt::TabFocus);
+	help->setFixedSize(16, 16);
+	help->setStyleSheet(QStringLiteral(
+		"QToolButton{color:#b4b9c1;background:transparent;border:1px solid #747b86;"
+		"border-radius:8px;padding:0;}"
+		"QToolButton:hover,QToolButton:focus{color:#fff;border-color:#b4b9c1;}"));
+	QObject::connect(help, &QToolButton::clicked, help, [help]() {
+		QToolTip::showText(help->mapToGlobal(help->rect().bottomLeft()), help->toolTip(), help, help->rect());
+	});
+	return help;
 }
 
 } // namespace harpia

@@ -192,7 +192,7 @@ private:
 		QCheckBox *number = nullptr, *firstFrame = nullptr;
 		QLineEdit *prefix = nullptr, *suffix = nullptr;
 		QSpinBox *start = nullptr, *digits = nullptr;
-		QLabel *preview = nullptr, *hint = nullptr;
+		QLabel *preview = nullptr, *warning = nullptr;
 		QString key;
 	};
 	CoverControls variationCover_, sparkCover_;

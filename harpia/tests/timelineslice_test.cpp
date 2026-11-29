@@ -14,6 +14,8 @@
 #include "editor/timeline/TimelineCompositor.hpp"
 #include "editor/timeline/TimelineSlice.hpp"
 #include "editor/timeline/TimelineView.hpp"
+#include "editor/component/BuiltinComponents.hpp"
+#include "editor/component/ComponentRegistry.hpp"
 
 #include <QApplication>
 #include <QImage>
@@ -125,6 +127,7 @@ int main(int argc, char **argv)
 {
 	std::setvbuf(stdout, nullptr, _IONBF, 0);
 	QApplication app(argc, argv);
+	registerBuiltinComponents(ComponentRegistry::instance());
 
 	const TimelineModel full = buildProject();
 
@@ -150,6 +153,35 @@ int main(int argc, char **argv)
 	}
 
 	std::printf("\n-- the excerpt renders what the project rendered --\n");
+	{
+		TimelineModel plain = full;
+		plain.tracks[1].clips[0].scale = 0.6;
+		TimelineModel animated = plain;
+		ComponentInstance zoom;
+		zoom.typeId = QStringLiteral("harpia.keyPressZoom");
+		zoom.instanceId = QStringLiteral("range-test");
+		zoom.inMs = 200;
+		zoom.props[QStringLiteral("countMode")] = 1;
+		animated.tracks[1].clips[0].components.append(zoom);
+		const TimelineModel excerpt = sliceTimeline(animated, 110, 330);
+		ok(renderDiff(animated, sliceTimeline(plain, 110, 330), 110, 16) > 0,
+		   "the press changes the picture during the range");
+		ok(renderDiff(animated, excerpt, 110, 16) == 0,
+		   "a range shorter than one press keeps the original zoom timing and envelope");
+	}
+	{
+		TimelineModel colored = full;
+		colored.backgroundColor = QColor(35, 68, 105);
+		const TimelineModel excerpt = sliceTimeline(colored, 7500, 8500);
+		MarkedProvider fp;
+		const QSize canvas(kCw, kCh + 20);
+		const QImage preview = TimelineCompositor::compose(colored, 7500, canvas, fp);
+		const QImage gap = TimelineCompositor::composeAtTime(excerpt, 750.0, canvas, fp);
+		ok(preview.pixelColor(0, 0) == colored.backgroundColor &&
+		   preview.pixelColor(kCw / 2, canvas.height() / 2) != colored.backgroundColor,
+		   "letterbox areas show the project background behind the clip");
+		ok(gap.pixelColor(0, 0) == colored.backgroundColor, "gaps in a range export keep the project background");
+	}
 	{
 		// A window that cuts INTO clips at both ends and straddles the join
 		// between the two base clips, so the slice has to trim heads, trim

@@ -2,6 +2,7 @@
 #include <Cocoa/Cocoa.h>
 
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <obs-module.h>
 #include <util/threading.h>
 #include <pthread.h>
@@ -31,6 +32,7 @@ API_AVAILABLE(macos(12.5))
 @interface ScreenCaptureDelegate : NSObject <SCStreamOutput, SCStreamDelegate>
 
 @property struct screen_capture *sc;
+- (void)detach;
 
 @end
 
@@ -46,6 +48,8 @@ struct API_AVAILABLE(macos(12.5)) screen_capture {
     bool show_hidden_windows;
     bool show_empty_names;
     bool audio_only;
+    bool capture_audio;
+    bool stream_started;
 
     SCStream *disp;
     SCStreamConfiguration *stream_properties;
@@ -55,7 +59,8 @@ struct API_AVAILABLE(macos(12.5)) screen_capture {
     os_event_t *stream_start_completed;
     os_sem_t *shareable_content_available;
     IOSurfaceRef current, prev;
-    bool capture_failed;
+    atomic_bool capture_failed;
+    atomic_bool frame_ready;
 
     pthread_mutex_t mutex;
 
@@ -69,6 +74,10 @@ struct API_AVAILABLE(macos(12.5)) screen_capture {
 bool is_screen_capture_available(void);
 
 API_AVAILABLE(macos(12.5)) void screen_capture_build_content_list(struct screen_capture *sc, bool display_capture);
+
+API_AVAILABLE(macos(12.5)) void screen_capture_stop_stream(struct screen_capture *sc);
+
+API_AVAILABLE(macos(12.5)) void screen_capture_release_content(struct screen_capture *sc);
 
 API_AVAILABLE(macos(12.5)) bool build_display_list(struct screen_capture *sc, obs_properties_t *props);
 

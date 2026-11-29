@@ -189,6 +189,7 @@ void RandomClipCompareRenderer::run()
 	std::vector<std::unique_ptr<Option>> options;
 	for (int k = 0; k < d_->input.clip.clipOptions.size(); ++k) {
 		auto option = std::make_unique<Option>();
+		option->model.backgroundColor = d_->input.backgroundColor;
 		TlClip clip = d_->input.clip;
 		const TlClipOption choice = clip.clipOptionAt(k);
 		const qint64 length = clip.srcLenMs();

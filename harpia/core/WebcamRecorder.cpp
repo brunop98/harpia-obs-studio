@@ -4,6 +4,10 @@
 #include "EncoderFactory.hpp"
 #include "ObsOutputs.hpp"
 
+#if defined(__APPLE__)
+#include "platform/CameraAccess.hpp"
+#endif
+
 #include <obs.h>
 
 #include <cstring>
@@ -85,6 +89,10 @@ std::vector<AudioDevice> WebcamRecorder::cameras()
 {
 	std::vector<AudioDevice> out;
 	const char *id = platformCameraId();
+#if defined(__APPLE__)
+	if (cameraAccessStatus() != CameraAccess::Allowed)
+		return out;
+#endif
 
 	if (!supported()) {
 		blog(LOG_WARNING,
@@ -129,6 +137,11 @@ bool WebcamRecorder::start(const Preset &preset, const std::string &deviceId, in
 			   const std::string &filePath, obs_source_t *sharedSource)
 {
 	teardown();
+
+#if defined(__APPLE__)
+	if (cameraAccessStatus() != CameraAccess::Allowed)
+		return false;
+#endif
 
 	if (width < 16 || height < 16)
 		return false;

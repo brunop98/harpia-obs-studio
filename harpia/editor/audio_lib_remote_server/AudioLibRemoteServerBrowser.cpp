@@ -100,6 +100,7 @@ AudioLibRemoteServerBrowser::AudioLibRemoteServerBrowser(const QString &action, 
 	sort_->addItem(QStringLiteral("Name"), QStringLiteral("name"));
 	sort_->addItem(QStringLiteral("Duration"), QStringLiteral("duration"));
 	sort_->addItem(QStringLiteral("Path"), QStringLiteral("path"));
+	sort_->addItem(QStringLiteral("Favorites"), QStringLiteral("favorites"));
 	direction_ = new QComboBox(this);
 	direction_->setObjectName(QStringLiteral("xa1Order"));
 	direction_->setAccessibleName(QStringLiteral("Sort direction"));
@@ -186,7 +187,16 @@ AudioLibRemoteServerBrowser::AudioLibRemoteServerBrowser(const QString &action, 
 	connect(searchDelay_, &QTimer::timeout, this, [this]() { searchPage(0); });
 	connect(query_, &QLineEdit::returnPressed, this, [this]() { searchPage(0); });
 	connect(query_, &QLineEdit::textChanged, this, &AudioLibRemoteServerBrowser::scheduleSearch);
-	connect(sort_, &QComboBox::currentIndexChanged, this, [this]() { searchPage(0); });
+	connect(sort_, &QComboBox::currentIndexChanged, this, [this]() {
+		const bool favorites = sort_->currentData().toString() == QLatin1String("favorites");
+		direction_->setEnabled(!favorites);
+		pathFilter_->setEnabled(!favorites);
+		extensionFilter_->setEnabled(!favorites);
+		playableFilter_->setEnabled(!favorites);
+		query_->setPlaceholderText(favorites ? QStringLiteral("Search favorite sounds by name…")
+						    : QStringLiteral("Search sounds by name or folder…"));
+		searchPage(0);
+	});
 	connect(direction_, &QComboBox::currentIndexChanged, this, [this]() { searchPage(0); });
 	connect(previous_, &QPushButton::clicked, this, [this]() { searchPage(offset_ - AudioLibRemoteServer::PageSize); });
 	connect(next_, &QPushButton::clicked, this, [this]() { searchPage(offset_ + AudioLibRemoteServer::PageSize); });
@@ -207,7 +217,7 @@ AudioLibRemoteServerBrowser::AudioLibRemoteServerBrowser(const QString &action, 
 			searchPage(offset_);
 			return;
 		}
-		status_->setText(catalog.address().isEmpty() ? catalog.discoveryStatus()
+		status_->setText(catalog.activeAddress().isEmpty() ? catalog.discoveryStatus()
 							   : pageStatus_ + QLatin1Char('\n') + catalog.discoveryStatus());
 	});
 	connect(results_, &QTreeWidget::currentItemChanged, this, [this]() {
@@ -369,7 +379,7 @@ void AudioLibRemoteServerBrowser::editConnection()
 	const auto updateDiscoveryStatus = [&]() {
 		discoveryStatus->setVisible(autoDiscover->isChecked());
 		discoveryStatus->setText(catalog.discoveryStatus().isEmpty()
-						 ? QStringLiteral("Save to find XA1 through ADB Master.")
+						 ? QStringLiteral("Save to find the XA1 over USB or Wi-Fi.")
 						 : catalog.discoveryStatus());
 	};
 	connect(autoDiscover, &QCheckBox::toggled, &dialog, updateDiscoveryStatus);
@@ -459,8 +469,8 @@ void AudioLibRemoteServerBrowser::editConnection()
 		updateCertificate();
 		clear->setEnabled(false);
 	});
-	auto *hint = new QLabel(QStringLiteral("Choose the XA1 device certificate or current LAN CA. "
-					      "For manual setup, use the HTTPS address shown in Servidor XA1."), &dialog);
+	auto *hint = new QLabel(QStringLiteral("For Wi-Fi, use the HTTPS address and certificate from Servidor XA1. "
+					      "The USB address is http://127.0.0.1:8766."), &dialog);
 	hint->setWordWrap(true);
 	form->addRow(hint);
 	auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
@@ -469,7 +479,7 @@ void AudioLibRemoteServerBrowser::editConnection()
 		const QUrl url = AudioLibRemoteServer::serverAddress(address->text());
 		if (url.isEmpty() && (!autoDiscover->isChecked() || !address->text().trimmed().isEmpty())) {
 			QMessageBox::warning(&dialog, dialog.windowTitle(),
-					     QStringLiteral("Enter the HTTPS address shown in Servidor XA1."));
+					     QStringLiteral("Enter the USB address or the HTTPS address shown in Servidor XA1."));
 			return;
 		}
 		const QString secret = password->text().isEmpty() && canKeepPassword() ? catalog.password()
@@ -533,14 +543,14 @@ void AudioLibRemoteServerBrowser::searchPage(int offset)
 		filterError = QStringLiteral("Minimum duration must be at most the maximum.");
 
 	auto &catalog = AudioLibRemoteServer::shared();
-	if (!filterError.isEmpty() || catalog.address().isEmpty()) {
+	if (!filterError.isEmpty() || catalog.activeAddress().isEmpty()) {
 		retryAfterDiscovery_ = filterError.isEmpty() && catalog.autoDiscover();
 		pageStatus_ = filterError;
 		if (pageStatus_.isEmpty()) {
 			pageStatus_ = retryAfterDiscovery_ ? catalog.discoveryStatus()
 							   : QStringLiteral("Set up the XA1 in Connection… to browse sounds.");
 			if (pageStatus_.isEmpty())
-				pageStatus_ = QStringLiteral("Looking for the XA1 on Wi-Fi…");
+				pageStatus_ = QStringLiteral("Looking for the XA1 over USB or Wi-Fi…");
 		}
 		status_->setText(pageStatus_);
 		updateActions();
@@ -556,12 +566,12 @@ void AudioLibRemoteServerBrowser::searchPage(int offset)
 			return;
 		searchReply_.clear();
 		AudioLibRemoteServer::Failure failure;
-		const AudioLibRemoteServer::Page page = catalog.readPage(*reply, failure);
+		const AudioLibRemoteServer::Page page = catalog.readPage(*reply, offset_, failure);
 		const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
 		retryAfterDiscovery_ = catalog.autoDiscover() && !failure.message.isEmpty() &&
 				       (httpStatus == 0 || httpStatus == 503);
 		total_ = page.total;
-		if (failure.message.isEmpty() && offset_ > 0 && offset_ >= total_) {
+		if (failure.message.isEmpty() && total_ >= 0 && offset_ > 0 && offset_ >= total_) {
 			searchPage(total_ == 0 ? 0 : ((total_ - 1) / AudioLibRemoteServer::PageSize) * AudioLibRemoteServer::PageSize);
 			return;
 		}
@@ -584,6 +594,9 @@ void AudioLibRemoteServerBrowser::searchPage(int offset)
 			pageStatus_ = failure.message;
 		else if (total_ == 0)
 			pageStatus_ = QStringLiteral("No results. Try a different search.");
+		else if (total_ < 0)
+			pageStatus_ = QStringLiteral("Page %1 · %2 sounds")
+					      .arg(1 + offset_ / AudioLibRemoteServer::PageSize).arg(page.sounds.size());
 		else
 			pageStatus_ = QStringLiteral("Page %1 of %2 · %3 sounds")
 					      .arg(1 + offset_ / AudioLibRemoteServer::PageSize)
@@ -609,7 +622,7 @@ void AudioLibRemoteServerBrowser::updateActions()
 	previewButton_->setEnabled(selected);
 	action_->setEnabled(selected);
 	previous_->setEnabled(!searchReply_ && offset_ > 0);
-	next_->setEnabled(!searchReply_ && offset_ + AudioLibRemoteServer::PageSize < total_);
+	next_->setEnabled(!searchReply_ && (total_ < 0 || offset_ + AudioLibRemoteServer::PageSize < total_));
 }
 
 void AudioLibRemoteServerBrowser::setErrorReport(const QString &report)

@@ -4,6 +4,9 @@ cmake_minimum_required(VERSION 3.28...3.30)
 # backend. It reuses OBS's capture/encoder/output plugins but ships its own
 # small Qt frontend instead of the full OBS Studio UI.
 
+option(ENABLE_HARPIA_XA1 "Build Harpia's XA1 remote audio integration" ON)
+option(ENABLE_HARPIA_YTDLP "Build Harpia's yt-dlp video download integration" ON)
+
 # Multimedia provides the editor's voiceover microphone capture (QAudioSource).
 # OpenGL provides the offscreen GPU shader pipeline (post-processing effects);
 find_package(Qt6 REQUIRED Widgets Gui Multimedia OpenGL Network)
@@ -65,7 +68,7 @@ foreach(graphics_library IN ITEMS opengl d3d11)
     target_compile_definitions(
       harpia-recorder
       PRIVATE
-        DL_${graphics_library_U}="$<$<IF:$<PLATFORM_ID:Windows>,TARGET_FILE_NAME,TARGET_SONAME_FILE_NAME>:OBS::libobs-${graphics_library}>"
+        DL_${graphics_library_U}="$<$<PLATFORM_ID:Darwin>:@executable_path/../Frameworks/>$<$<IF:$<PLATFORM_ID:Windows,Darwin>,TARGET_FILE_NAME,TARGET_SONAME_FILE_NAME>:OBS::libobs-${graphics_library}>"
     )
   else()
     target_compile_definitions(harpia-recorder PRIVATE DL_${graphics_library_U}="")
@@ -339,17 +342,12 @@ target_sources(
     editor/VoiceoverMixer.hpp
     editor/SceneDetector.cpp
     editor/SceneDetector.hpp
+    editor/SceneSplitDialog.cpp
+    editor/SceneSplitDialog.hpp
     editor/EditorColors.hpp
     editor/FadeCurve.hpp
     editor/AudioPreview.cpp
     editor/AudioPreview.hpp
-    editor/audio_lib_remote_server/AudioLibRemoteServerBrowser.cpp
-    editor/audio_lib_remote_server/AudioLibRemoteServerBrowser.hpp
-    editor/audio_lib_remote_server/AudioLibRemoteServer.cpp
-    editor/audio_lib_remote_server/AudioLibRemoteServer.hpp
-    editor/audio_lib_remote_server/AudioLibRemoteServerPreview.cpp
-    editor/audio_lib_remote_server/AudioLibRemoteServerPreview.hpp
-    editor/audio_lib_remote_server/AudioLibRemoteServerSound.hpp
     editor/TimelineAudio.cpp
     editor/TimelineAudio.hpp
     editor/TimelineOverview.cpp
@@ -396,12 +394,6 @@ target_sources(
     editor/subtitles/SecretStore.hpp
     editor/subtitles/SubtitleDialog.cpp
     editor/subtitles/SubtitleDialog.hpp
-    editor/ytdlp/YtDlp.cpp
-    editor/ytdlp/YtDlp.hpp
-    editor/ytdlp/YtDlpSettingsWidget.cpp
-    editor/ytdlp/YtDlpSettingsWidget.hpp
-    editor/ytdlp/UrlDownloadDialog.cpp
-    editor/ytdlp/UrlDownloadDialog.hpp
     editor/component/ShaderComponent.cpp
     editor/timeline/ZoomKeyframes.cpp
     editor/timeline/ZoomKeyframes.hpp
@@ -437,6 +429,7 @@ target_sources(
     editor/timeline/PathCurve.hpp
     editor/timeline/VariationPresets.hpp
     editor/timeline/TimelineView.cpp
+    editor/timeline/SceneSplit.hpp
     editor/timeline/PastePlacement.hpp
     editor/timeline/SoundRules.cpp
     editor/timeline/SoundRules.hpp
@@ -467,11 +460,46 @@ target_sources(
     editor/script/TransformScript.hpp
 )
 
+if(ENABLE_HARPIA_XA1)
+  target_compile_definitions(harpia-recorder PRIVATE HARPIA_HAVE_XA1=1)
+  target_sources(
+    harpia-recorder
+    PRIVATE
+      editor/audio_lib_remote_server/AudioLibRemoteServer.cpp
+      editor/audio_lib_remote_server/AudioLibRemoteServer.hpp
+      editor/audio_lib_remote_server/AudioLibRemoteServerBrowser.cpp
+      editor/audio_lib_remote_server/AudioLibRemoteServerBrowser.hpp
+      editor/audio_lib_remote_server/AudioLibRemoteServerPreview.cpp
+      editor/audio_lib_remote_server/AudioLibRemoteServerPreview.hpp
+      editor/audio_lib_remote_server/AudioLibRemoteServerSound.hpp
+  )
+  if(OS_WINDOWS)
+    target_sources(
+      harpia-recorder
+      PRIVATE
+        editor/audio_lib_remote_server/AudioLibRemoteServerWindowsTrust.cpp
+        editor/audio_lib_remote_server/AudioLibRemoteServerWindowsTrust.hpp
+    )
+  endif()
+endif()
+
+if(ENABLE_HARPIA_YTDLP)
+  target_compile_definitions(harpia-recorder PRIVATE HARPIA_HAVE_YTDLP=1)
+  target_sources(
+    harpia-recorder
+    PRIVATE
+      editor/ytdlp/YtDlp.cpp
+      editor/ytdlp/YtDlp.hpp
+      editor/ytdlp/YtDlpSettingsWidget.cpp
+      editor/ytdlp/YtDlpSettingsWidget.hpp
+      editor/ytdlp/UrlDownloadDialog.cpp
+      editor/ytdlp/UrlDownloadDialog.hpp
+  )
+endif()
+
 # Platform-specific idle detection + foreground-window backends.
 if(OS_WINDOWS)
   target_sources(harpia-recorder PRIVATE
-    editor/audio_lib_remote_server/AudioLibRemoteServerWindowsTrust.cpp
-    editor/audio_lib_remote_server/AudioLibRemoteServerWindowsTrust.hpp
     platform/win/WinIdleMonitor.cpp
     platform/win/WinForegroundWatcher.cpp
     platform/win/WinWindowList.cpp
@@ -493,7 +521,7 @@ if(OS_WINDOWS)
     OUTPUT "${_harpia_rc_gen}/harpia_version_rc.h"
     COMMAND "${CMAKE_COMMAND}" -DVERSION_HPP=${CMAKE_CURRENT_SOURCE_DIR}/Version.hpp
             -DOUT=${_harpia_rc_gen}/harpia_version_rc.h -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/harpia-rc-version.cmake
-    DEPENDS Version.hpp cmake/harpia-rc-version.cmake
+    DEPENDS Version.hpp cmake/HarpiaVersion.cmake cmake/harpia-rc-version.cmake
     COMMENT "Harpia version for the Windows resources"
     VERBATIM)
   target_sources(harpia-recorder PRIVATE "${_harpia_rc_gen}/harpia_version_rc.h")
@@ -523,15 +551,22 @@ elseif(OS_MACOS)
     platform/mac/MacForegroundWatcher.cpp
     platform/mac/MacWindowList.cpp
     platform/mac/MacCameraAccess.cpp
+    platform/mac/MacCapture.hpp
+    platform/mac/MacCapture.mm
     platform/mac/MacPhoneSharing.mm
     platform/OsIntegrationStub.cpp)
-  set_source_files_properties(platform/mac/MacPhoneSharing.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-  target_link_libraries(harpia-recorder PRIVATE "-framework CoreGraphics" "-framework Cocoa")
+  set_source_files_properties(
+    platform/mac/MacCapture.mm platform/mac/MacPhoneSharing.mm
+    PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
+  )
+  target_link_libraries(
+    harpia-recorder PRIVATE "-framework AVFoundation" "-framework CoreGraphics" "-framework Cocoa"
+  )
 endif()
 
 if(OS_WINDOWS)
   include(cmake/os-windows.cmake)
-else()
+elseif(NOT OS_MACOS)
   # Google's Noto emoji, drawn in text clips (editor/timeline/Emoji.hpp), next
   # to the program. Windows copies them into the rundir (cmake/os-windows.cmake).
   add_custom_command(
@@ -552,3 +587,7 @@ set_target_properties_obs(
 # at runtime; linking libobs does not make a targeted build include them.
 include(cmake/HarpiaRuntimeTargets.cmake)
 harpia_add_runtime_dependencies(harpia-recorder)
+
+if(OS_MACOS)
+  include(cmake/os-macos.cmake)
+endif()

@@ -116,6 +116,7 @@ inline const char *tlLaneName(int lane)
 // Styling for a text clip. Rendered by TimelineCompositor with QPainter, so the
 // preview and the exported frames use identical text.
 enum TlTextBoxShape { TlTextBoxRectangle = 0, TlTextBoxFitText = 1 };
+enum TlTextVerticalAlign { TlTextAlignManual = 0, TlTextAlignTop, TlTextAlignMiddle, TlTextAlignBottom };
 
 struct TlText {
 	QString text = QStringLiteral("Text");
@@ -143,6 +144,7 @@ struct TlText {
 	int boxRadius = 16;       // corner radius; clamped to half the shorter side,
 				  // so a large value gives a clean pill
 	int align = 1; // 0 = left, 1 = centre, 2 = right (multi-line blocks)
+	int verticalAlign = TlTextAlignManual; // placement of the whole block in the video frame
 	// Case style, applied when the caption is DRAWN and never to `text` itself.
 	// 0 = as typed, 1 = Title Case, 2 = ALL UPPER, 3 = all lower.
 	//
@@ -172,7 +174,8 @@ struct TlText {
 		       outlineWidth == o.outlineWidth && outlineColor == o.outlineColor &&
 		       boxEnabled == o.boxEnabled && boxShape == o.boxShape && boxColor == o.boxColor &&
 		       boxOpacity == o.boxOpacity && boxPadX == o.boxPadX && boxPadY == o.boxPadY &&
-		       boxRadius == o.boxRadius && align == o.align && textCase == o.textCase;
+		       boxRadius == o.boxRadius && align == o.align && verticalAlign == o.verticalAlign &&
+		       textCase == o.textCase;
 	}
 };
 
@@ -1342,6 +1345,8 @@ struct TlSoundRule {
 // the display order (index 0 is the top lane) and, for video, the compositing
 // order: the HIGHER lane renders in FRONT, so index 0 is drawn last/on top.
 struct TimelineModel {
+	QColor backgroundColor = Qt::black;
+
 	// There is no project-level Inverse Selection here any more. A spotlight is
 	// a CLIP on an effect track, carrying its own areas -- so it has a start and
 	// an end you can see and drag, it dims only the tracks below it, and a
@@ -1577,7 +1582,8 @@ struct TimelineModel {
 
 	bool operator==(const TimelineModel &o) const
 	{
-		return tracks == o.tracks && markers == o.markers && markerLabels == o.markerLabels &&
+		return backgroundColor == o.backgroundColor && tracks == o.tracks && markers == o.markers &&
+		       markerLabels == o.markerLabels &&
 		       videoEndMs == o.videoEndMs && soundRules == o.soundRules && tags == o.tags &&
 		       spark == o.spark;
 	}

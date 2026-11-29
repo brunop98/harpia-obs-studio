@@ -173,6 +173,7 @@ struct EvalContext {
 	// by preview resolution or the size of the decoded image copy.
 	QSize scriptSize;
 	PropBag p; // this component's properties, already resolved at tMs
+	QString instanceId; // stable identity for reproducible per-instance variation
 
 	double tSec() const { return double(tMs) / 1000.0; }
 	double u() const { return durMs > 0 ? double(tMs) / double(durMs) : 0.0; } // 0..1

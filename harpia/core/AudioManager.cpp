@@ -2,6 +2,10 @@
 
 #include "ObsChannel.hpp"
 
+#if defined(__APPLE__)
+#include "platform/mac/MacCapture.hpp"
+#endif
+
 #include <obs.h>
 
 #include <algorithm>
@@ -28,7 +32,7 @@ const char *AudioManager::outputCaptureId()
 #if defined(_WIN32)
 	return "wasapi_output_capture";
 #elif defined(__APPLE__)
-	return "coreaudio_output_capture";
+	return "sck_audio_capture";
 #else
 	return "pulse_output_capture";
 #endif
@@ -105,6 +109,12 @@ std::unique_ptr<AudioManager::Meter> AudioManager::makeMeter(const char *sourceI
 	m->source = obs_source_create(sourceId, name, settings, nullptr);
 	if (!m->source)
 		return nullptr;
+#if defined(__APPLE__)
+	if (obs_obj_invalid(m->source)) {
+		obs_source_release(m->source);
+		return nullptr;
+	}
+#endif
 
 	m->channel = channel;
 	obs_set_output_source(channel, m->source);
@@ -175,6 +185,11 @@ void AudioManager::rebuildPc()
 		destroyMeter(m);
 	pc_.clear();
 	pcPlan_.clear();
+#if defined(__APPLE__)
+	// Request permission from the recorder UI before creating a desktop stream.
+	if (pcOn_ && !mac_capture::screenAccessGranted())
+		return;
+#endif
 	for (size_t i = 0; i < plan.size() && i < std::size(kPcChannels); ++i) {
 		const PcAudioCapture &c = plan[i];
 		const std::string name = "harpia_pc_audio" + (i ? "_" + std::to_string(i + 1) : std::string());
@@ -209,7 +224,12 @@ void AudioManager::rebuildPc()
 
 void AudioManager::setDesktopEnabled(bool on)
 {
+#if defined(__APPLE__)
+	// A preset loaded before Screen Recording was allowed has no live source.
+	if (on == pcOn_ && (!on || !pc_.empty()))
+#else
 	if (on == pcOn_)
+#endif
 		return;
 	pcOn_ = on;
 	rebuildPc();
@@ -257,6 +277,11 @@ float AudioManager::desktopPeakDb() const
 void AudioManager::beginHold(const std::vector<std::string> &micDeviceIds)
 {
 	hold_ = true;
+#if defined(__APPLE__)
+	if (mac_capture::mediaPermissionStatus(mac_capture::MediaPermission::Microphone) !=
+	    mac_capture::PermissionStatus::Granted)
+		return;
+#endif
 	for (const std::string &id : micDeviceIds) {
 		if (mics_.count(id))
 			continue; // already live; leave it exactly as it is
@@ -304,6 +329,11 @@ void AudioManager::endHold()
 
 void AudioManager::setMicEnabled(const std::string &deviceId, bool on)
 {
+#if defined(__APPLE__)
+	if (on && mac_capture::mediaPermissionStatus(mac_capture::MediaPermission::Microphone) !=
+			  mac_capture::PermissionStatus::Granted)
+		return;
+#endif
 	auto it = mics_.find(deviceId);
 	if (on) {
 		if (it != mics_.end()) {

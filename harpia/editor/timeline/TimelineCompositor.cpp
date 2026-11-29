@@ -523,7 +523,8 @@ size_t qHash(const TextSpriteKey &k, size_t seed = 0)
 	const TlText &t = k.t;
 	return qHashMulti(seed, t.text, t.fontFamily, t.fontPx, t.bold, t.italic, t.color.rgba(), t.outlineWidth,
 			  t.outlineColor.rgba(), t.boxEnabled, t.boxColor.rgba(), t.boxOpacity, t.boxPadX, t.boxPadY,
-			  t.boxRadius, t.boxShape, t.align, t.textCase, k.canvasW, k.canvasH, k.scale, k.phaseX, k.phaseY);
+			  t.boxRadius, t.boxShape, t.align, t.verticalAlign, t.textCase, k.canvasW, k.canvasH,
+			  k.scale, k.phaseX, k.phaseY);
 }
 
 struct TextSprite {
@@ -553,6 +554,59 @@ QSize TimelineCompositor::textNaturalSize(const TlText &t, QSize canvas)
 	const double py = t.boxEnabled ? t.boxPadY * k * 2.0 : 0.0;
 	return QSize(std::max(1, int(std::ceil(block.width() + px))),
 		     std::max(1, int(std::ceil(block.height() + py))));
+}
+
+namespace {
+
+QRectF captionPaintBounds(const CachedText &text, double outline, QRectF background)
+{
+	QRectF bounds = text.path.boundingRect().adjusted(-outline, -outline, outline, outline);
+	bounds = bounds.united(background);
+	for (const auto &mark : text.marks)
+		bounds = bounds.united(mark.first);
+	for (const auto &emoji : text.emoji)
+		bounds = bounds.united(emoji.first);
+	return bounds;
+}
+
+double alignedTextY(int align, const TlTransform &tf, int height, const QRectF &localBounds)
+{
+	if (align == TlTextAlignManual)
+		return tf.posY * height;
+	QTransform transform;
+	if (std::abs(tf.rotation) > 0.001)
+		transform.rotate(tf.rotation);
+	const double scale = std::max(0.001, tf.scale);
+	transform.scale(scale, scale);
+	const QRectF bounds = transform.mapRect(localBounds);
+	switch (align) {
+	case TlTextAlignTop: return -bounds.top();
+	case TlTextAlignMiddle: return height / 2.0 - bounds.center().y();
+	case TlTextAlignBottom: return height - bounds.bottom();
+	default: return tf.posY * height;
+	}
+}
+
+} // namespace
+
+QRectF TimelineCompositor::textRectOnCanvas(const TlText &t, const TlTransform &tf, QSize canvas)
+{
+	if (t.text.isEmpty() || canvas.isEmpty())
+		return {};
+	CachedText &text = cachedText(t, buildFont(t, canvas), canvas);
+	const double k = textScale(canvas);
+	QRectF background;
+	if (t.boxEnabled) {
+		background = t.boxShape == TlTextBoxFitText
+			? fittedBackground(text, t.boxPadX * k, t.boxPadY * k, t.boxRadius * k).boundingRect()
+			: text.block.adjusted(-t.boxPadX * k, -t.boxPadY * k, t.boxPadX * k, t.boxPadY * k);
+	}
+	const QRectF bounds = text.block.united(captionPaintBounds(text, t.outlineWidth * k, background));
+	const double scale = std::max(0.001, tf.scale);
+	const double halfW = std::max(std::abs(bounds.left()), std::abs(bounds.right())) * scale;
+	const double halfH = std::max(std::abs(bounds.top()), std::abs(bounds.bottom())) * scale;
+	const double y = alignedTextY(t.verticalAlign, tf, canvas.height(), bounds);
+	return QRectF(tf.posX * canvas.width() - halfW, y - halfH, 2.0 * halfW, 2.0 * halfH);
 }
 
 QRectF TimelineCompositor::clipRectOnCanvas(const TlTransform &tf, QSize canvas, QSize srcSize)
@@ -630,6 +684,11 @@ void TimelineCompositor::drawTextClip(QPainter &p, const TlClip &c, const TlTran
 	const double boxR = std::min(t.boxRadius * k, std::min(box.width(), box.height()) / 2.0);
 	const QPainterPath *fittedBox = t.boxEnabled && t.boxShape == TlTextBoxFitText
 		? &fittedBackground(ct, t.boxPadX * k, t.boxPadY * k, t.boxRadius * k) : nullptr;
+	const auto paintBounds = [&] {
+		return captionPaintBounds(ct, outline, t.boxEnabled ? (fittedBox ? fittedBox->boundingRect() : box) : QRectF());
+	};
+	const double centreY = t.verticalAlign == TlTextAlignManual ? tf.posY * canvas.height()
+		: alignedTextY(t.verticalAlign, tf, canvas.height(), block.united(paintBounds()));
 	const auto paintCaption = [&](QPainter &q) {
 		if (t.boxEnabled) {
 			QColor fill = t.boxColor;
@@ -679,7 +738,7 @@ void TimelineCompositor::drawTextClip(QPainter &p, const TlClip &c, const TlTran
 		static thread_local QHash<TextSpriteKey, TextSprite> sprites;
 		static thread_local qint64 spriteBytes = 0;
 		const double s = std::max(0.001, tf.scale);
-		const double cx = tf.posX * canvas.width(), cy = tf.posY * canvas.height();
+		const double cx = tf.posX * canvas.width(), cy = centreY;
 		const double ax = std::floor(cx), ay = std::floor(cy);
 		int phx = int(std::lround((cx - ax) * kTextPhaseSteps));
 		int phy = int(std::lround((cy - ay) * kTextPhaseSteps));
@@ -697,13 +756,7 @@ void TimelineCompositor::drawTextClip(QPainter &p, const TlClip &c, const TlTran
 		if (it == sprites.end()) {
 			// Everything the caption can paint, in its own space: the glyphs,
 			// their scaled outline and the box.
-			QRectF local = path.boundingRect().adjusted(-outline, -outline, outline, outline);
-			if (t.boxEnabled)
-				local = local.united(fittedBox ? fittedBox->boundingRect() : box);
-			for (const auto &mk : ct.marks)
-				local = local.united(mk.first);
-			for (const auto &e : ct.emoji)
-				local = local.united(e.first);
+			const QRectF local = paintBounds();
 			const double px = double(phx) / kTextPhaseSteps, py = double(phy) / kTextPhaseSteps;
 			const int left = int(std::floor(px + local.left() * s)) - 2;
 			const int top = int(std::floor(py + local.top() * s)) - 2;
@@ -739,7 +792,7 @@ void TimelineCompositor::drawTextClip(QPainter &p, const TlClip &c, const TlTran
 	p.setOpacity(std::clamp(tf.opacity, 0.0, 1.0));
 	// Position, spin and zoom: the text transforms about its own centre, like a
 	// video clip (the path below is already built centred on the origin).
-	p.translate(tf.posX * canvas.width(), tf.posY * canvas.height());
+	p.translate(tf.posX * canvas.width(), centreY);
 	if (std::abs(tf.rotation) > 0.001)
 		p.rotate(tf.rotation);
 	p.scale(std::max(0.001, tf.scale), std::max(0.001, tf.scale));
@@ -861,7 +914,7 @@ QImage TimelineCompositor::composeAtTime(const TimelineModel &m, double exactOut
 		return fail("TL-CANVAS-ALLOC", QStringLiteral(
 			"Qt could not allocate the RGBA image for the timeline canvas. "
 			"Available memory may be insufficient, or the dimensions may exceed image limits."));
-	out.fill(Qt::black); // gaps and letterbox areas read as black
+	out.fill(m.backgroundColor);
 
 	QPainter p(&out);
 	if (!p.isActive())

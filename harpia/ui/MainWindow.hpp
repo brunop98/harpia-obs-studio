@@ -24,6 +24,9 @@
 #include "ui/WindowPicker.hpp"
 
 #include <QElapsedTimer>
+#if defined(__APPLE__)
+#include <QDeadlineTimer>
+#endif
 #include <QHash>
 #include <QPoint>
 #include <QMainWindow>
@@ -199,6 +202,12 @@ private:
 	// De-duplicate a preset name against the other presets ("Name (2)"…).
 	std::string uniquePresetName(const std::string &wanted, const std::string &selfId) const;
 	void startRecording();
+	void startArmedRecording();
+#if defined(__APPLE__)
+	bool requestMacScreenAccess();
+	bool prepareMacRecording();
+	void waitForMacCaptureFrame(QDeadlineTimer deadline);
+#endif
 	AutoSplitSettings recordingSplitSettings() const;
 	void finalizeRecordingParts();
 	void applyLiveCapture(); // (re)bind the live capture to the current mode

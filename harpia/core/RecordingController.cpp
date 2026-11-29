@@ -215,8 +215,7 @@ bool RecordingController::start(const Preset &preset, const std::string &fullFil
 	}
 
 	if (usesFfmpegOutput_) {
-		// GIF / exotic formats: ffmpeg_output resolves the muxer from
-		// format_name and encodes via libav directly (no obs_encoder objects).
+		// GIF: encode directly through FFmpeg using raw video frames.
 		obs_data_t *settings = obs_data_create();
 		obs_data_set_string(settings, "url", fullFilePath.c_str());
 		obs_data_set_string(settings, "format_name", formatToString(preset.format));
@@ -247,8 +246,10 @@ bool RecordingController::start(const Preset &preset, const std::string &fullFil
 		obs_output_update(output_, settings);
 		obs_data_release(settings);
 
-		// No audio track for GIF.
-		obs_output_set_media(output_, obs_get_video(), nullptr);
+		// libobs requires the audio graph for this output type. Select no
+		// mixes so it only delivers raw video for GIF.
+		obs_output_set_media(output_, obs_get_video(), obs_get_audio());
+		obs_output_set_mixers(output_, 0);
 	} else {
 		// MP4 / MKV / MOV / AVI: encoded muxer recording (supports pause).
 		std::string vid = EncoderFactory::videoEncoderId(preset);

@@ -13,12 +13,9 @@ namespace harpia {
 
 namespace {
 
-// The whole UI, a little under the platform default (Segoe UI 9pt on Windows),
-// and tooltips smaller again. These two numbers ARE the app's text size — turn
-// them up or down and everything follows, including the role sizes below.
-// (0.82 / 0.72 until v0.1.443, which read as too small.)
+// Scale the body and tooltip fonts independently from the platform default.
 constexpr double kBaseScale = 0.92;
-constexpr double kTooltipScale = 0.80;
+constexpr double kTooltipScale = 0.96;
 
 // Below this the text stops being smaller and starts being unreadable, and on
 // a low-DPI display it turns to mush. Nothing derived here goes under it.

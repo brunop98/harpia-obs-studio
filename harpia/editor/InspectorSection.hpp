@@ -32,6 +32,7 @@ public:
 	QPushButton *header() const { return head_; }
 
 	void setTitle(const QString &title);
+	void addHeaderHelp(const QString &text);
 	QString title() const { return title_; }
 
 	bool expanded() const { return expanded_; }

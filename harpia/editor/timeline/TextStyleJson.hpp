@@ -33,6 +33,8 @@ inline QJsonObject textStyleToJson(const TlText &t)
 	o[QStringLiteral("boxOpacity")] = t.boxOpacity;
 	o[QStringLiteral("boxRadius")] = t.boxRadius;
 	o[QStringLiteral("align")] = t.align;
+	if (t.verticalAlign != TlTextAlignManual)
+		o[QStringLiteral("verticalAlign")] = t.verticalAlign;
 	o[QStringLiteral("case")] = t.textCase;
 	return o;
 }
@@ -63,6 +65,9 @@ inline void applyTextStyleFromJson(const QJsonObject &o, TlText &t)
 	t.boxOpacity = o.value(QStringLiteral("boxOpacity")).toDouble(0.6);
 	t.boxRadius = o.value(QStringLiteral("boxRadius")).toInt(6);
 	t.align = o.value(QStringLiteral("align")).toInt(1);
+	t.verticalAlign = o.value(QStringLiteral("verticalAlign")).toInt(TlTextAlignManual);
+	if (t.verticalAlign < TlTextAlignManual || t.verticalAlign > TlTextAlignBottom)
+		t.verticalAlign = TlTextAlignManual;
 	// Absent in every project written before case styles existed, and 0 there
 	// means "as typed" -- which is exactly what those captions did.
 	t.textCase = o.value(QStringLiteral("case")).toInt(0);

@@ -100,12 +100,8 @@ void ObsContext::addModulePaths()
 		obs_add_module_path(pluginsPath, dataWithModule.c_str());
 	}
 
-#if defined(__APPLE__)
-	// macOS bundle layout — a single, unambiguous path.
-	blog(LOG_INFO,
-	     "[harpia] plugin path: binaries='../PlugIns'; data='../PlugIns/%%module%%.plugin/Contents/Resources'");
-	obs_add_module_path("../PlugIns", "../PlugIns/%module%.plugin/Contents/Resources");
-#else
+	// libobs uses NSBundle to locate the embedded plugins, independent of cwd.
+#if !defined(__APPLE__)
 	// Windows/Linux: we support two install layouts (running from the OBS
 	// rundir with the exe under bin/64bit, or with plugins beside the exe).
 	// Both candidate paths can resolve to the SAME physical folder depending on
@@ -355,7 +351,7 @@ std::vector<std::string> ObsContext::missingDependencies() const
 	const char *captureIds[] = {"monitor_capture"};
 	const char *capturePlugin = "win-capture";
 #elif defined(__APPLE__)
-	const char *captureIds[] = {"screen_capture", "display_capture"};
+	const char *captureIds[] = {"screen_capture"};
 	const char *capturePlugin = "mac-capture";
 #else
 	const char *captureIds[] = {"xshm_input", "pipewire-screen-capture-source"};

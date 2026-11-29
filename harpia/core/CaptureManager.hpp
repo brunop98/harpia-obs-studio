@@ -49,6 +49,10 @@ struct CaptureRegion {
 	bool operator!=(const CaptureRegion &o) const { return !(*this == o); }
 };
 
+#if defined(__APPLE__)
+enum class DisplayCaptureStatus { Waiting, Ready, Failed };
+#endif
+
 // Creates and owns the screen-capture source and wires it into libobs' output
 // channel 0 (the video the encoders see). For the MVP this captures a full
 // monitor; a crop_filter hook is in place for the region-selection feature.
@@ -77,6 +81,11 @@ public:
 
 	// Current captured content size (e.g. the window's size). False if unknown.
 	bool sourceSize(uint32_t &w, uint32_t &h) const;
+
+#if defined(__APPLE__)
+	// Readiness of the display currently visible in the capture scene.
+	DisplayCaptureStatus displayCaptureStatus() const;
+#endif
 
 	// Emit one snapshot of the current source, crop and scene transform. Call
 	// when arming a take, never from the mouse-follow or zoom tick.

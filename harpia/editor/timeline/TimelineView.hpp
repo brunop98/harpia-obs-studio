@@ -5,7 +5,9 @@
 #include "ClipShuffle.hpp"   // ShuffleOptions
 #include "RandomClipInstances.hpp"
 #include "../EditorColors.hpp"
+#ifdef HARPIA_HAVE_XA1
 #include "../audio_lib_remote_server/AudioLibRemoteServerSound.hpp"
+#endif
 
 #include <QCursor>
 #include <QFont>
@@ -26,6 +28,8 @@ class QScrollBar;
 class QTimer;
 
 namespace harpia {
+
+struct SceneSplitPart;
 
 // Runtime-tweakable geometry for the multi-track timeline (Dev-panel tunable).
 struct TimelineViewParams {
@@ -74,10 +78,10 @@ struct TlSelection {
 };
 
 // Force ripple: the track's clips in their current order with every gap
-// between them closed. The first clip stays where it is; a clip overlapping
-// the one before it (a transition) keeps its overlap. Only outStartMs changes,
-// and clips keep their index. Returns how many clips moved.
-int closeTrackGaps(TlTrack &t);
+// between them closed. The first clip stays where it is. Overlaps are kept
+// unless removeTransitions is set. Only outStartMs changes, and clips keep
+// their index. Returns how many clips moved.
+int closeTrackGaps(TlTrack &t, bool removeTransitions = false);
 
 class TimelineView : public QWidget {
 	Q_OBJECT
@@ -249,7 +253,7 @@ public:
 	bool selectingWithBox() const { return mode_ == Mode::Marquee; }
 	// Force ripple on one track (the track menu's action), as one undo step.
 	// Returns how many clips moved; 0 changes nothing and records nothing.
-	int forceRipple(int track);
+	int forceRipple(int track, bool removeTransitions = false);
 	const TlClip *selectedClipPtr() const;
 	void updateSelectedClip(const TlClip &c); // Inspector edits; respects lock and speed ripple
 
@@ -370,6 +374,10 @@ public:
 	// Fit the edit in the view: its last clip near the right edge.
 	void zoomToFit();
 
+	static constexpr qint64 kMinClipMs = 100;
+	bool canAutoSplit(int track, int clip) const;
+	bool applyAutoSplit(int track, int clip, const QVector<SceneSplitPart> &parts);
+
 	// The content area, for tests: everything left of it is the track gutter,
 	// and a test that recomputed the margins itself would drift from the layout
 	// it is meant to be checking.
@@ -479,7 +487,9 @@ signals:
 	// between lanes (or past the last one) and asked for a track to be made
 	// there; otherwise `track` is the lane it landed on.
 	void filesDropped(const QStringList &paths, int track, int newTrackAt, qint64 outMs);
+#ifdef HARPIA_HAVE_XA1
 	void remoteAudioDropped(const AudioLibRemoteServerSound &sound, int track, int newTrackAt, qint64 outMs);
+#endif
 	// A finished, discrete edit (drag released, split, delete, paste, track op).
 	// Always paired with clipsChanged; the window uses it to close an undo entry
 	// immediately instead of waiting out the coalescing timer.
@@ -516,6 +526,7 @@ signals:
 	void respeakRequested(int track, int clip, qint64 atOutMs);
 	// "Slip..." from a clip's menu: the editor opens the Slip window for it.
 	void slipRequested(int track, int clip);
+	void autoSplitRequested(int track, int clip);
 	void freezeSoundsRequested();
 	// "Export this clip…" / "Export selection…". The window owns the export
 	// dialog and the media pool, so the view only says which slice of output

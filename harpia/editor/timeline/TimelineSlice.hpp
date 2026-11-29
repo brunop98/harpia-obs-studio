@@ -31,6 +31,7 @@
 // window, the exporter and the tests all share one copy.
 
 #include "TimelineModel.hpp"
+#include "../component/KeyPressZoom.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -52,6 +53,20 @@ struct TlSpan {
 	bool operator==(const TlSpan &o) const { return fromMs == o.fromMs && toMs == o.toMs; }
 };
 
+// Keep the keys outside the trimmed range so each track still interpolates
+// from the same neighboring keys at the new start.
+inline void rebaseClipKeyframes(TlClip &clip, qint64 headMs)
+{
+	for (TlKeyframe &key : clip.keys)
+		key.tMs -= headMs;
+	for (FxKey &key : clip.fx.keys)
+		key.tMs -= headMs;
+	for (ComponentInstance &component : clip.components)
+		for (auto &keys : component.keys)
+			for (PropKey &key : keys)
+				key.tMs -= headMs;
+}
+
 // Slice `src` down to the output-time window [fromMs, toMs), rebased to 0.
 //
 // Tracks are all kept, empty or not. Not for the render's sake -- an empty lane
@@ -62,6 +77,7 @@ struct TlSpan {
 inline TimelineModel sliceTimeline(const TimelineModel &src, qint64 fromMs, qint64 toMs)
 {
 	TimelineModel out;
+	out.backgroundColor = src.backgroundColor;
 	fromMs = std::max<qint64>(0, fromMs);
 	if (toMs <= fromMs)
 		return out; // an empty window is empty, not the whole project
@@ -83,6 +99,9 @@ inline TimelineModel sliceTimeline(const TimelineModel &src, qint64 fromMs, qint
 
 			TlClip nc = c;
 			nc.outStartMs = s - fromMs;
+			if ((head > 0 || tail > 0) && !nc.components.isEmpty())
+				for (ComponentInstance &component : nc.components)
+					preserveKeyPressZoomTiming(component, head, c.outDurationMs());
 			if (c.freeDuration()) {
 				// A still, a caption or an effect has no source clock --
 				// its src range only ever encodes a length. Same rewrite
@@ -99,22 +118,7 @@ inline TimelineModel sliceTimeline(const TimelineModel &src, qint64 fromMs, qint
 			}
 
 			if (head > 0) {
-				// All three keyframe tracks are measured from the clip's
-				// own start, so cutting the head off has to slide them
-				// back by the same amount or every animation jumps.
-				//
-				// Keys that fall outside the surviving range are KEPT
-				// rather than dropped: a channel holds its first/last key
-				// outside the keyed span, so the key just before the cut
-				// is what makes the pose at the cut correct.
-				for (TlKeyframe &k : nc.keys)
-					k.tMs -= head;
-				for (FxKey &k : nc.fx.keys)
-					k.tMs -= head;
-				for (auto it = nc.components.begin(); it != nc.components.end(); ++it)
-					for (auto kit = it->keys.begin(); kit != it->keys.end(); ++kit)
-						for (PropKey &pk : kit.value())
-							pk.tMs -= head;
+				rebaseClipKeyframes(nc, head);
 
 				// A fade the cut lands past is gone entirely (exact); one
 				// the cut lands inside keeps what is left of it, which

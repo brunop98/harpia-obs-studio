@@ -2,6 +2,7 @@
 #include "PastePlacement.hpp"
 
 #include "SoundRules.hpp"
+#include "SceneSplit.hpp"
 #include "SeparateClips.hpp"
 #include "TextVariations.hpp"
 
@@ -61,7 +62,6 @@ QString effectClipLabel(const TlClip &c)
 } // namespace
 
 namespace {
-constexpr qint64 kMinClipMs = 100;
 constexpr qint64 kTailMs = 5000;   // draggable space past the end
 constexpr qint64 kMinSpanMs = 8000;
 
@@ -1046,7 +1046,11 @@ QStringList TimelineView::droppableFiles(const QMimeData *mime)
 
 void TimelineView::dragEnterEvent(QDragEnterEvent *e)
 {
-	if (!dynamic_cast<const AudioLibRemoteServerSoundDrag *>(e->mimeData()) && droppableFiles(e->mimeData()).isEmpty())
+	bool accepted = !droppableFiles(e->mimeData()).isEmpty();
+#ifdef HARPIA_HAVE_XA1
+	accepted = accepted || dynamic_cast<const AudioLibRemoteServerSoundDrag *>(e->mimeData());
+#endif
+	if (!accepted)
 		return;
 	fileDrag_ = true;
 	e->acceptProposedAction();
@@ -1060,8 +1064,10 @@ void TimelineView::dragMoveEvent(QDragMoveEvent *e)
 	// group -- the same call an internal drag makes, so the indicator means the
 	// same thing. Pointing a music file at a video lane and highlighting it
 	// would have promised a landing place the drop cannot honour.
-	const bool audio = dynamic_cast<const AudioLibRemoteServerSoundDrag *>(e->mimeData()) ||
-			   allAudio(droppableFiles(e->mimeData()));
+	bool audio = allAudio(droppableFiles(e->mimeData()));
+#ifdef HARPIA_HAVE_XA1
+	audio = audio || dynamic_cast<const AudioLibRemoteServerSoundDrag *>(e->mimeData());
+#endif
 	drop_ = dropTargetAt(int(e->position().y()), audio ? TlTrack::Kind::Audio : TlTrack::Kind::Video);
 	update();
 	e->acceptProposedAction();
@@ -1076,22 +1082,26 @@ void TimelineView::dragLeaveEvent(QDragLeaveEvent *)
 
 void TimelineView::dropEvent(QDropEvent *e)
 {
-	const auto *remoteSound = dynamic_cast<const AudioLibRemoteServerSoundDrag *>(e->mimeData());
-	const QStringList files = droppableFiles(e->mimeData());
 	fileDrag_ = false;
-	const DropTarget d = remoteSound ? dropTargetAt(int(e->position().y()), TlTrack::Kind::Audio) : drop_;
+	const DropTarget d = drop_;
 	drop_ = DropTarget();
 	update();
-	if (!remoteSound && files.isEmpty())
-		return;
 	// Where along the timeline it was dropped, not the playhead: the pointer is
 	// the whole point of dropping onto the lanes rather than pressing Add.
 	const qint64 at = std::max<qint64>(0, xToMs(int(e->position().x())));
+#ifdef HARPIA_HAVE_XA1
+	if (const auto *remoteSound = dynamic_cast<const AudioLibRemoteServerSoundDrag *>(e->mimeData())) {
+		const DropTarget target = dropTargetAt(int(e->position().y()), TlTrack::Kind::Audio);
+		e->acceptProposedAction();
+		emit remoteAudioDropped(remoteSound->sound, target.track, target.newTrackAt, at);
+		return;
+	}
+#endif
+	const QStringList files = droppableFiles(e->mimeData());
+	if (files.isEmpty())
+		return;
 	e->acceptProposedAction();
-	if (remoteSound)
-		emit remoteAudioDropped(remoteSound->sound, d.track, d.newTrackAt, at);
-	else
-		emit filesDropped(files, d.track, d.newTrackAt, at);
+	emit filesDropped(files, d.track, d.newTrackAt, at);
 }
 
 const TlClip *TimelineView::selectedClipPtr() const
@@ -1606,6 +1616,14 @@ void TimelineView::showTrackMenu(int track, const QPoint &globalPos, qint64 atOu
 			       t.locked ? QStringLiteral("The track is locked.")
 					: QStringLiteral("There are no gaps between this track's clips."));
 	}
+	QAction *forceRipWithTransitions = nullptr;
+	if (t.kind == TlTrack::Kind::Video) {
+		forceRipWithTransitions = rippleMenu->addAction(QStringLiteral("Force ripple (remove gaps and transitions)"));
+		TlTrack probe = t;
+		disableBecause(forceRipWithTransitions, !t.locked && closeTrackGaps(probe, true) > 0,
+			       t.locked ? QStringLiteral("The track is locked.")
+					: QStringLiteral("There are no gaps or overlaps between this track's clips."));
+	}
 	ripple->setCheckable(true);
 	ripple->setChecked(t.ripple);
 	QAction *rename = appearance->addAction(QStringLiteral("Rename track…"));
@@ -1694,8 +1712,8 @@ void TimelineView::showTrackMenu(int track, const QPoint &globalPos, qint64 atOu
 		t.ripple = !t.ripple;
 	} else if (chosen == speedRipple) {
 		t.rippleSpeed = !t.rippleSpeed;
-	} else if (chosen == forceRip) {
-		forceRipple(track); // commits on its own
+	} else if (chosen == forceRip || chosen == forceRipWithTransitions) {
+		forceRipple(track, chosen == forceRipWithTransitions); // commits on its own
 		return;
 	} else if (chosen == rename) {
 		bool ok = false;
@@ -3064,10 +3082,8 @@ void TimelineView::paintEvent(QPaintEvent *)
 
 	drawMarkers(p);
 
-	// Hover marker: while the pointer is over a clip the preview follows it
-	// rather than the playhead, which is otherwise invisible and reads as the
-	// preview having jumped on its own. Dashed and amber so it can't be mistaken
-	// for the playhead — an edit still lands at the playhead, not here.
+	// Mark the timeline position shown in the hover preview. Use a dashed amber
+	// line to distinguish it from the playhead, where edits still land.
 	if (hoverMs_ >= 0 && !dragging) {
 		const int hx = msToX(hoverMs_);
 		const QRect c = contentRect();
@@ -3533,7 +3549,7 @@ void TimelineView::mousePressEvent(QMouseEvent *e)
 	update();
 }
 
-int closeTrackGaps(TlTrack &t)
+int closeTrackGaps(TlTrack &t, bool removeTransitions)
 {
 	const int n = t.clips.size();
 	if (n < 2)
@@ -3548,13 +3564,14 @@ int closeTrackGaps(TlTrack &t)
 	});
 	// Every clip first moves left by however much the gaps before it closed
 	// (`shift`), so a clip overlapping its neighbour (a transition) travels
-	// with it and keeps the overlap; only then is a gap still left closed.
+	// with it and keeps the overlap. To remove transitions too, place every
+	// clip directly at the end of the previous one.
 	int moved = 0;
 	qint64 shift = 0;
 	qint64 end = t.clips[order[0]].outEndMs(); // the first clip stays put
 	for (int k = 1; k < n; ++k) {
 		TlClip &c = t.clips[order[k]];
-		qint64 start = c.outStartMs - shift;
+		qint64 start = removeTransitions ? end : c.outStartMs - shift;
 		if (start > end) { // a gap: close it
 			shift += start - end;
 			start = end;
@@ -3601,17 +3618,25 @@ void TimelineView::setSelectionState(const TlSelection &s)
 	update();
 }
 
-int TimelineView::forceRipple(int track)
+int TimelineView::forceRipple(int track, bool removeTransitions)
 {
 	if (track < 0 || track >= model_.tracks.size() || model_.tracks[track].locked)
 		return 0;
-	const int moved = closeTrackGaps(model_.tracks[track]);
+	TlTrack &t = model_.tracks[track];
+	if (removeTransitions && t.kind != TlTrack::Kind::Video)
+		return 0;
+	const int moved = closeTrackGaps(t, removeTransitions);
 	if (moved == 0)
 		return 0;
+	const bool selectedTransitionRemoved = removeTransitions && selTransition_ && selTrack_ == track;
+	if (selectedTransitionRemoved)
+		selTransition_ = false;
 	clampView();
 	updateGeometry();
 	update();
 	commitEdit(); // one undo step for the whole track
+	if (selectedTransitionRemoved)
+		emit selectionChanged(selTrack_, selClip_);
 	return moved;
 }
 
@@ -3965,8 +3990,8 @@ void TimelineView::mouseMoveEvent(QMouseEvent *e)
 
 	int track = -1;
 	const int clip = clipAtPoint(pos, &track);
-	if (pos.x() < contentRect().x() && laneAtY(pos.y()) >= 0 &&
-	    headerHitAt(laneAtY(pos.y()), pos) == HeaderHit::None) {
+	const QRect content = contentRect();
+	if (pos.x() < content.x() && track >= 0 && headerHitAt(track, pos) == HeaderHit::None) {
 		setCursor(Qt::OpenHandCursor);
 		QToolTip::showText(e->globalPosition().toPoint(),
 			QStringLiteral("Drag this track header up or down to reorder tracks in its group."), this);
@@ -3983,21 +4008,21 @@ void TimelineView::mouseMoveEvent(QMouseEvent *e)
 			setCursor(Qt::SizeHorCursor);
 		else
 			setCursor(Qt::OpenHandCursor);
-		if (e->buttons() == Qt::NoButton) {
-			const qint64 om = xToMs(pos.x());
-			if (om != hoverMs_) {
-				hoverMs_ = om;
-				update(); // move the hover marker with the mouse
-				emit hoverScrub(om);
-			}
-		}
 	} else {
 		unsetCursor();
-		if (hoverMs_ >= 0) { // off the clips: the preview is no longer following
-			hoverMs_ = -1;
+	}
+
+	if (track >= 0 && content.contains(pos) && e->buttons() == Qt::NoButton) {
+		const qint64 outMs = xToMs(pos.x());
+		if (outMs != hoverMs_) {
+			hoverMs_ = outMs;
 			update();
-			emit hoverScrubEnded(); // ...so put it back on the playhead
+			emit hoverScrub(outMs);
 		}
+	} else if (hoverMs_ >= 0) {
+		hoverMs_ = -1;
+		update();
+		emit hoverScrubEnded();
 	}
 }
 
@@ -5354,6 +5379,85 @@ void TimelineView::splitClip(int track, int clip, qint64 atOutMs)
 	commitEdit();
 }
 
+bool TimelineView::canAutoSplit(int track, int clip) const
+{
+	if (track < 0 || track >= model_.tracks.size())
+		return false;
+	const TlTrack &lane = model_.tracks[track];
+	if (lane.locked || lane.kind != TlTrack::Kind::Video || clip < 0 || clip >= lane.clips.size())
+		return false;
+	const TlClip &video = lane.clips[clip];
+	return video.type == TlClip::Type::Video && video.sourceId > 0 &&
+	       !missingSources_.contains(video.sourceId) && video.srcStartMs >= 0 &&
+	       video.srcEndMs > video.srcStartMs && video.outDurationMs() >= 2 * kMinClipMs;
+}
+
+bool TimelineView::applyAutoSplit(int track, int clip, const QVector<SceneSplitPart> &parts)
+{
+	if (!canAutoSplit(track, clip) || parts.size() < 2)
+		return false;
+	TlTrack &lane = model_.tracks[track];
+	const TlClip original = lane.clips[clip];
+	const qint64 originalDuration = original.outDurationMs();
+	const qint64 originalEnd = original.outStartMs + originalDuration;
+	QVector<TlClip> split;
+	split.reserve(parts.size());
+	qint64 sourceStart = original.srcStartMs;
+	qint64 timelineStart = original.outStartMs;
+	for (const SceneSplitPart &part : parts) {
+		if (part.source.fromMs != sourceStart || !part.source.isValid() ||
+		    part.source.toMs > original.srcEndMs || part.timeline.fromMs != timelineStart ||
+		    part.timeline.durationMs() < kMinClipMs || part.timeline.toMs > originalEnd)
+			return false;
+		TlClip piece = original;
+		piece.srcStartMs = part.source.fromMs;
+		piece.srcEndMs = part.source.toMs;
+		piece.outStartMs = part.timeline.fromMs;
+		const qint64 duration = part.timeline.durationMs();
+		// Individual rounding can make adjacent retimed parts overlap or gap.
+		// Match the reviewed boundaries when the original rate rounds differently.
+		if (piece.outDurationMs() != duration)
+			piece.speed = piece.srcLenMs() / double(duration);
+		if (piece.outDurationMs() != duration)
+			return false;
+		const qint64 head = piece.outStartMs - original.outStartMs;
+		if (head > 0) {
+			piece.objectId = TlClip::nextObjectId();
+			piece.randomClipFamily.clear();
+			piece.transition = {};
+			piece.fadeInMs = 0;
+			rebaseClipKeyframes(piece, head);
+			for (ClipWordTime &word : piece.words) {
+				word.startMs -= head;
+				word.endMs -= head;
+			}
+		}
+		const bool last = part.timeline.toMs == originalEnd;
+		if (!last)
+			piece.fadeOutMs = 0;
+		piece.clampFades();
+		for (ComponentInstance &component : piece.components) {
+			preserveKeyPressZoomTiming(component, head, originalDuration);
+			if (head > 0)
+				component.inMs = 0;
+			if (!last)
+				component.outMs = 0;
+		}
+		clip_variations::shiftOthers(piece, piece.srcStartMs - original.srcStartMs);
+		clip_variations::syncShown(piece);
+		split.append(std::move(piece));
+		sourceStart = part.source.toMs;
+		timelineStart = part.timeline.toMs;
+	}
+	if (sourceStart != original.srcEndMs || timelineStart != originalEnd)
+		return false;
+	lane.clips.insert(clip + 1, split.size() - 1, TlClip{});
+	std::move(split.begin(), split.end(), lane.clips.begin() + clip);
+	selectClip(track, clip);
+	commitEdit();
+	return true;
+}
+
 // Put a new effect clip on `track` starting at `atOutMs`. Used by the effect
 // track's context menu, so the clip lands on the track you right-clicked and at
 // the point you clicked -- not on whichever track a generic "add" would pick.
@@ -5616,6 +5720,17 @@ void TimelineView::showClipMenu(int track, int clip, const QPoint &globalPos, qi
 					       "close to the clip's edge (each half needs at least %1 ms). "
 					       "Right-click further inside the clip.")
 					.arg(kMinClipMs));
+	QAction *autoSplit = nullptr;
+	if (model_.tracks[track].kind == TlTrack::Kind::Video && c.type == TlClip::Type::Video && c.sourceId > 0) {
+		autoSplit = menu.addAction(QStringLiteral("Auto Split (FFmpeg)…"));
+		autoSplit->setObjectName(QStringLiteral("timelineAutoSplitAction"));
+		autoSplit->setToolTip(QStringLiteral("Detect scene changes in this clip and preview the parts before splitting."));
+		disableBecause(autoSplit, canAutoSplit(track, clip),
+			       locked ? lockedWhy
+				      : missingSources_.contains(c.sourceId)
+					? QStringLiteral("Find the missing video file before detecting scenes.")
+					: QStringLiteral("The clip is too short to split into two usable parts."));
+	}
 	// Slip: another moment of the same footage, without trimming or moving.
 	QAction *slip = timing->addAction(QStringLiteral("Slip…"));
 	{
@@ -6078,6 +6193,8 @@ void TimelineView::showClipMenu(int track, int clip, const QPoint &globalPos, qi
 	}
 	if (chosen == split) {
 		splitClip(track, clip, atOutMs);
+	} else if (autoSplit && chosen == autoSplit) {
+		emit autoSplitRequested(track, clip);
 	} else if (chosen == pasteInstance) {
 		emit pasteInstanceRequested(atOutMs);
 	} else if (independent && chosen == independent) {

@@ -32,5 +32,5 @@ static inline void device_list_add(struct device_list *list, struct device_item 
 	memset(item, 0, sizeof(struct device_item));
 }
 
-extern void coreaudio_enum_devices(struct device_list *list, bool input);
+extern void coreaudio_enum_devices(struct device_list *list);
 extern bool coreaudio_get_device_id(CFStringRef uid, AudioDeviceID *id);

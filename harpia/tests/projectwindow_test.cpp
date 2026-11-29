@@ -13,12 +13,14 @@
 #include "editor/timeline/TimelineView.hpp"
 
 #include <QApplication>
+#include <QColorDialog>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QJsonDocument>
 #include <QPushButton>
 #include <QThread>
+#include <QTimer>
 
 #include <cstdio>
 
@@ -237,6 +239,20 @@ int main(int argc, char **argv)
 	tv1->setModel(m);
 	emit tv1->clipsChanged(); // as an edit would: the rules' Sounds lane is (re)built
 	settle(400);
+	const QColor background(35, 68, 105);
+	auto *backgroundButton = w1.findChild<QPushButton *>(QStringLiteral("projectBackgroundButton"));
+	ok(backgroundButton && tv1->model().backgroundColor == Qt::black,
+	   "the project has a background picker and starts with black");
+	if (backgroundButton) {
+		QTimer::singleShot(0, &w1, [&]() {
+			if (auto *picker = w1.findChild<QColorDialog *>()) {
+				picker->setCurrentColor(background);
+				picker->accept();
+			}
+		});
+		backgroundButton->click();
+	}
+	ok(tv1->model().backgroundColor == background, "accepting the picker updates the project background");
 	const TimelineModel saved = tv1->model();
 
 	// Quiet: the same file, without the "Project saved." box a test cannot click.
@@ -258,6 +274,9 @@ int main(int argc, char **argv)
 	const TimelineModel back = tv2->model();
 
 	std::printf("\n-- what came back --\n");
+	const auto *loadedBackgroundButton = w2.findChild<QPushButton *>(QStringLiteral("projectBackgroundButton"));
+	ok(back.backgroundColor == background && loadedBackgroundButton &&
+	   loadedBackgroundButton->text() == background.name().toUpper(), "the project background and its swatch are restored");
 	ok(back.tracks.size() == saved.tracks.size(), "every lane, the empty one and the Sounds lane too");
 	ok(back.tracks.size() >= 4 && back.tracks[2].rippleSpeed && !back.tracks[2].ripple &&
 	   !back.tracks[3].rippleSpeed && back.tracks[3].ripple,

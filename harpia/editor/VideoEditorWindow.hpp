@@ -73,7 +73,9 @@ namespace harpia {
 class InspectorSection;
 class ToolbarLayout;
 class SubtitleDialog;
+#ifdef HARPIA_HAVE_YTDLP
 class UrlDownloadDialog;
+#endif
 class LinkDownload;
 class PreviewRenderWarning;
 }
@@ -135,7 +137,9 @@ class TransformEvaluator;
 class KeyList;
 class ParamSlider;
 class AudioPreview;
+#ifdef HARPIA_HAVE_XA1
 class AudioLibRemoteServerBrowser;
+#endif
 
 // One video the editor can cut from. The first source is the file the editor
 // was launched on; more are added via the sidebar / drag-and-drop. Each owns
@@ -266,6 +270,7 @@ public:
 	void respeakSentence(int track, int clip, qint64 atOutMs);
 	// Slip... from a clip's menu: the Slip window for it, applied on OK.
 	void openSlip(int track, int clip);
+	void openAutoSplit(int track, int clip);
 	// The new take in place of the old: the narration's audio spliced (a new
 	// file beside the old one), the sentence's captions rebuilt in their own
 	// style, everything after it in the narration moved by the difference.
@@ -364,7 +369,9 @@ private slots:
 	void onSourceDoubleClicked(QListWidgetItem *item); // append whole clip as a cut
 	void onRemoveSource();       // remove the selected source (if unused)
 	void openRecordingLibrary(); // Add > Add from Library (Full editing only)
+#ifdef HARPIA_HAVE_XA1
 	void openRemoteAudio();
+#endif
 	void refreshLibrary();       // rescan the library folders into the Library tab
 	void onLibraryDoubleClicked(QListWidgetItem *item); // add a library clip as a source
 	void onThumbReady(const QString &path);             // library thumbnail decoded
@@ -466,7 +473,6 @@ private:
 	qint64 outputDurationMs() const;  // trimmed/assembled output length
 	qint64 currentOutputMs() const;   // output-time under the playhead right now
 	QString voiceoverTempDir();       // per-session temp dir for takes (lazy)
-	void onSceneDetected(const QVector<qint64> &cutMs, const QString &err); // auto-cut result
 
 	// Show/hide the right-hand properties panel, opening it wide enough that its
 	// own controls are not clipped.
@@ -633,8 +639,10 @@ private:
 	// A video or image dropped from the desktop onto the timeline lanes.
 	void onFilesDroppedOnTimeline(const QStringList &paths, int track, int newTrackAt,
 				      qint64 outMs);
+#ifdef HARPIA_HAVE_XA1
 	void importRemoteTimelineSound(const AudioLibRemoteServerSound &sound, int track, int newTrackAt,
 				   qint64 outMs);
+#endif
 	void addEffectClip(); // toolbar: drop an effect clip on an effect track
 
 	// The effect-clip Inspector used to be here: a type combo, a parameter form
@@ -655,9 +663,10 @@ private:
 	QAction *addImageAct_ = nullptr;
 	QAction *pasteAct_ = nullptr;       // Add > Paste; greyed when nothing on the clipboard can be placed
 	QAction *addFxClipAct_ = nullptr;   // "Effect clip" -> an effect CLIP
-	QAction *addUrlAct_ = nullptr;      // "Video from URL…", only when yt-dlp was found
+#ifdef HARPIA_HAVE_YTDLP
 	UrlDownloadDialog *urlDialog_ = nullptr;
 	void openUrlDownload();
+#endif
 	QString sessionAudioDir(); // per-session temp dir for decoded proxies
 
 	// ---- Direct manipulation of the selected clip in the preview ----
@@ -671,7 +680,8 @@ private:
 	TlTransform xfGestureBase_;
 	bool xfGestureActive_ = false;
 	void onPreviewTransformZoom(double factor, double cursorXNorm, double cursorYNorm);
-	void applySelectedClipTransform(const TlTransform &tf);
+	TlTransform previewClipTransform(const TlClip &clip, qint64 time) const;
+	void applySelectedClipTransform(const TlTransform &tf, bool manualVertical = false);
 	void syncPreviewTransformTarget(bool refreshPath = true); // arm/disarm + refresh the outline
 	// The selected clip's position keys drawn on the preview, to click, drag,
 	// add to and delete from. Refreshed with the outline above.
@@ -744,7 +754,9 @@ private:
 	QListWidget *sourceList_ = nullptr;      // "Sources" tab of the floating panel
 	QListWidget *libraryList_ = nullptr;     // "Library" tab (existing recordings)
 	QTabWidget *sourcesTabs_ = nullptr;
+#ifdef HARPIA_HAVE_XA1
 	AudioLibRemoteServerBrowser *remoteAudioBrowser_ = nullptr;
+#endif
 	QWidget *multiCutSourceRow_ = nullptr;  // source picker above the Multi-Cut tracks
 	QComboBox *multiCutSourceCombo_ = nullptr;
 	void refreshMultiCutSources();
@@ -934,7 +946,6 @@ private:
 	QLabel *textBatchNote_ = nullptr;
 	QWidget *captionLaneBox_ = nullptr;
 	QLabel *captionLaneTitle_ = nullptr;
-	QLabel *captionLaneNote_ = nullptr;
 	QComboBox *captionLanePos_ = nullptr;
 	QDoubleSpinBox *captionLaneX_ = nullptr;
 	QDoubleSpinBox *captionLaneY_ = nullptr;
@@ -1023,7 +1034,8 @@ private:
 	QCheckBox *boldChk_ = nullptr;
 	QCheckBox *italicChk_ = nullptr;
 	QCheckBox *titleCaseChk_ = nullptr;
-	QComboBox *alignCombo_ = nullptr;
+	QButtonGroup *alignButtons_ = nullptr;
+	QButtonGroup *verticalAlignButtons_ = nullptr;
 	QPushButton *textColorBtn_ = nullptr;
 	QDoubleSpinBox *outlineWSpin_ = nullptr;
 	QPushButton *outlineColorBtn_ = nullptr;
@@ -1118,6 +1130,7 @@ private:
 	QString projectAuthor_;
 	QDateTime projectCreated_;
 	QDateTime lastAutosave_;
+	QColor savedProjectBackground_ = Qt::black;
 	QTimer *autosaveTimer_ = nullptr;
 	QWidget *projectBox_ = nullptr;
 	QLabel *pjName_ = nullptr;
@@ -1149,6 +1162,7 @@ private:
 	QWidget *pjResCustom_ = nullptr;
 	QComboBox *pjFpsCombo_ = nullptr;
 	QDoubleSpinBox *pjFpsSpin_ = nullptr;
+	QPushButton *pjBackgroundButton_ = nullptr;
 	QFormLayout *pjFmtForm_ = nullptr; // owns the two Custom rows
 	QLabel *pjAspect_ = nullptr;
 	QLabel *pjFormatWarn_ = nullptr;
@@ -1157,6 +1171,7 @@ private:
 	void buildProjectInspector(QVBoxLayout *into);
 	void refreshProjectInspector();
 	void syncProjectFormatControls(); // push the current values into the widgets
+	void syncProjectBackgroundControl();
 	void applyProjectFormat();        // read the widgets, re-render, re-measure
 	void onNewProject();
 	void onSaveProjectAs();
@@ -1173,7 +1188,7 @@ private:
 	void doAutosave();
 	void revealProjectFolder();
 	// A collapsible "▾ Title" section; returns the body to fill in.
-	QWidget *addSection(QVBoxLayout *into, const QString &title, bool expanded);
+	QWidget *addSection(QVBoxLayout *into, const QString &title, bool expanded, const QString &help = {});
 	// Wrap form rows and shrink drop-downs so every tab fits the panel's width.
 	void fitInspectorToWidth();
 
@@ -1304,8 +1319,6 @@ private:
 	void onSpotlightPoseDragged(int index, const SpotPose &pose);
 	int selectedMaskRow() const;
 	QWidget *spotBox_ = nullptr;
-	QLabel *spotHdr_ = nullptr;       // names the subject: this clip, or the project
-	QLabel *spotScopeHint_ = nullptr; // and explains what that means
 	QCheckBox *spotOn_ = nullptr;
 	QCheckBox *spotInvert_ = nullptr;
 	QListWidget *spotList_ = nullptr;
@@ -1367,7 +1380,7 @@ private:
 	    panelCardGap_ = 6, panelVoMargin_ = 14, panelVoSpacing_ = 8, panelVoBtnH_ = 32, panelChipGap_ = 3,
 	    panelConsoleMinH_ = 180;
 	EditorInspectorParams inspectorParams_;
-	QVBoxLayout *insContentLayout_ = nullptr;
+	QList<QVBoxLayout *> insTabLayouts_;
 	QVector<EditorSnapshot> history_;
 	int histIndex_ = -1;    // current position in history_
 	// The newest entry was recorded in this pass of the event loop. A
@@ -1465,11 +1478,6 @@ private:
 	// Export button, which offers the selection but does not assume it.
 	TlSpan pendingExportSpan_;
 	QVector<QPair<int, int>> pendingSeparateClips_;
-
-	// Auto-cut (scene detection) runs on a worker thread.
-	std::thread sceneThread_;
-	std::atomic<bool> sceneCancel_{false};
-	QProgressDialog *sceneProgress_ = nullptr;
 
 	// ---- Voiceover (narration recorded over the video) ----
 	VoiceoverTrack *voTrack_ = nullptr;

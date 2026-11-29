@@ -6,22 +6,12 @@
 #
 #   cmake -DVERSION_HPP=<path>/Version.hpp -DOUT=<path>/harpia_version_rc.h -P harpia-rc-version.cmake
 
-file(STRINGS "${VERSION_HPP}" _lines REGEX "^#define HARPIA_VERSION_(MAJOR|MINOR|PATCH) [0-9]+")
-foreach(_part MAJOR MINOR PATCH)
-  set(_v_${_part} "")
-  foreach(_line IN LISTS _lines)
-    if(_line MATCHES "^#define HARPIA_VERSION_${_part} ([0-9]+)")
-      set(_v_${_part} "${CMAKE_MATCH_1}")
-    endif()
-  endforeach()
-  if(_v_${_part} STREQUAL "")
-    message(FATAL_ERROR "harpia-rc-version: no HARPIA_VERSION_${_part} in ${VERSION_HPP}")
-  endif()
-endforeach()
+include("${CMAKE_CURRENT_LIST_DIR}/HarpiaVersion.cmake")
+harpia_read_version("${VERSION_HPP}")
 
 set(_text "// Generated from Version.hpp by cmake/harpia-rc-version.cmake. Do not edit.
-#define HARPIA_RC_VERSION ${_v_MAJOR},${_v_MINOR},${_v_PATCH},0
-#define HARPIA_RC_VERSION_STR \"${_v_MAJOR}.${_v_MINOR}.${_v_PATCH}\"
+#define HARPIA_RC_VERSION ${HARPIA_VERSION_MAJOR},${HARPIA_VERSION_MINOR},${HARPIA_VERSION_PATCH},0
+#define HARPIA_RC_VERSION_STR \"${HARPIA_VERSION_MAJOR}.${HARPIA_VERSION_MINOR}.${HARPIA_VERSION_PATCH}\"
 ")
 
 # Only rewritten when it changes, so an unchanged version does not recompile the

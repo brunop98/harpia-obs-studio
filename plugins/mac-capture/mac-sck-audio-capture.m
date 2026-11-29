@@ -5,30 +5,6 @@ const char *sck_audio_capture_getname(void *unused __unused)
     return obs_module_text("SCK.Audio.Name");
 }
 
-API_AVAILABLE(macos(13.0)) static void destroy_audio_screen_stream(struct screen_capture *sc)
-{
-    if (sc->disp && !sc->capture_failed) {
-        [sc->disp stopCaptureWithCompletionHandler:^(NSError *_Nullable error) {
-            if (error && error.code != SCStreamErrorAttemptToStopStreamState) {
-                MACCAP_ERR("destroy_audio_screen_stream: Failed to stop stream with error %s\n",
-                           [[error localizedFailureReason] cStringUsingEncoding:NSUTF8StringEncoding]);
-            }
-        }];
-    }
-
-    if (sc->stream_properties) {
-        [sc->stream_properties release];
-        sc->stream_properties = NULL;
-    }
-
-    if (sc->disp) {
-        [sc->disp release];
-        sc->disp = NULL;
-    }
-
-    os_event_destroy(sc->stream_start_completed);
-}
-
 API_AVAILABLE(macos(13.0)) static void sck_audio_capture_destroy(void *data)
 {
     struct screen_capture *sc = data;
@@ -36,18 +12,8 @@ API_AVAILABLE(macos(13.0)) static void sck_audio_capture_destroy(void *data)
     if (!sc)
         return;
 
-    destroy_audio_screen_stream(sc);
-
-    if (sc->shareable_content) {
-        os_sem_wait(sc->shareable_content_available);
-        [sc->shareable_content release];
-        os_sem_destroy(sc->shareable_content_available);
-        sc->shareable_content_available = NULL;
-    }
-
-    if (sc->capture_delegate) {
-        [sc->capture_delegate release];
-    }
+    screen_capture_stop_stream(sc);
+    screen_capture_release_content(sc);
     [sc->application_id release];
 
     pthread_mutex_destroy(&sc->mutex);
@@ -56,7 +22,7 @@ API_AVAILABLE(macos(13.0)) static void sck_audio_capture_destroy(void *data)
 
 API_AVAILABLE(macos(13.0)) static bool init_audio_screen_stream(struct screen_capture *sc)
 {
-    SCContentFilter *content_filter;
+    SCContentFilter *content_filter = nil;
     if (sc->capture_failed) {
         sc->capture_failed = false;
         obs_source_update_properties(sc->source);
@@ -65,25 +31,26 @@ API_AVAILABLE(macos(13.0)) static bool init_audio_screen_stream(struct screen_ca
     sc->stream_properties = [[SCStreamConfiguration alloc] init];
     os_sem_wait(sc->shareable_content_available);
 
-    SCDisplayRef (^get_target_display)(void) = ^SCDisplayRef {
-        for (SCDisplay *display in sc->shareable_content.displays) {
-            if (display.displayID == sc->display) {
-                return display;
-            }
+    SCDisplay *target_display = nil;
+    for (SCDisplay *display in sc->shareable_content.displays) {
+        if (display.displayID == sc->display) {
+            target_display = display;
+            break;
         }
-        return nil;
-    };
+    }
+    if (!target_display) {
+        os_sem_post(sc->shareable_content_available);
+        MACCAP_ERR("No display is available for system audio capture");
+        return false;
+    }
 
     switch (sc->audio_capture_type) {
         case ScreenCaptureAudioDesktopStream: {
-            SCDisplay *target_display = get_target_display();
-
             NSArray *empty = [[NSArray alloc] init];
             content_filter = [[SCContentFilter alloc] initWithDisplay:target_display excludingWindows:empty];
             [empty release];
         } break;
         case ScreenCaptureAudioApplicationStream: {
-            SCDisplay *target_display = get_target_display();
             SCRunningApplication *target_application = nil;
             for (SCRunningApplication *application in sc->shareable_content.applications) {
                 if ([application.bundleIdentifier isEqualToString:sc->application_id]) {
@@ -102,6 +69,8 @@ API_AVAILABLE(macos(13.0)) static bool init_audio_screen_stream(struct screen_ca
         } break;
     }
     os_sem_post(sc->shareable_content_available);
+    if (!content_filter)
+        return false;
     [sc->stream_properties setQueueDepth:8];
 
     [sc->stream_properties setCapturesAudio:TRUE];
@@ -122,6 +91,8 @@ API_AVAILABLE(macos(13.0)) static bool init_audio_screen_stream(struct screen_ca
         [sc->stream_properties setChannelCount:channel_count];
     }
 
+    sc->capture_delegate = [[ScreenCaptureDelegate alloc] init];
+    sc->capture_delegate.sc = sc;
     sc->disp = [[SCStream alloc] initWithFilter:content_filter configuration:sc->stream_properties
                                        delegate:sc->capture_delegate];
     [content_filter release];
@@ -134,10 +105,7 @@ API_AVAILABLE(macos(13.0)) static bool init_audio_screen_stream(struct screen_ca
     if (!did_add_output) {
         MACCAP_ERR("init_audio_screen_stream: Failed to add video stream output with error %s\n",
                    [[error localizedFailureReason] cStringUsingEncoding:NSUTF8StringEncoding]);
-        [error release];
-        [sc->disp release];
-        sc->disp = NULL;
-        return !did_add_output;
+        return false;
     }
 
     did_add_output = [sc->disp addStreamOutput:sc->capture_delegate type:SCStreamOutputTypeAudio sampleHandlerQueue:nil
@@ -145,12 +113,10 @@ API_AVAILABLE(macos(13.0)) static bool init_audio_screen_stream(struct screen_ca
     if (!did_add_output) {
         MACCAP_ERR("init_audio_screen_stream: Failed to add audio stream output with error %s\n",
                    [[error localizedFailureReason] cStringUsingEncoding:NSUTF8StringEncoding]);
-        [error release];
-        [sc->disp release];
-        sc->disp = NULL;
-        return !did_add_output;
+        return false;
     }
-    os_event_init(&sc->stream_start_completed, OS_EVENT_TYPE_MANUAL);
+    if (os_event_init(&sc->stream_start_completed, OS_EVENT_TYPE_MANUAL) != 0)
+        return false;
 
     __block BOOL did_stream_start = false;
     [sc->disp startCaptureWithCompletionHandler:^(NSError *_Nullable error2) {
@@ -158,14 +124,12 @@ API_AVAILABLE(macos(13.0)) static bool init_audio_screen_stream(struct screen_ca
         if (!did_stream_start) {
             MACCAP_ERR("init_audio_screen_stream: Failed to start capture with error %s\n",
                        [[error localizedFailureReason] cStringUsingEncoding:NSUTF8StringEncoding]);
-            // Clean up disp so it isn't stopped
-            [sc->disp release];
-            sc->disp = NULL;
         }
         os_event_signal(sc->stream_start_completed);
     }];
     os_event_wait(sc->stream_start_completed);
 
+    sc->stream_started = did_stream_start;
     return did_stream_start;
 }
 
@@ -178,21 +142,24 @@ static void sck_audio_capture_defaults(obs_data_t *settings)
 API_AVAILABLE(macos(13.0)) static void *sck_audio_capture_create(obs_data_t *settings, obs_source_t *source)
 {
     struct screen_capture *sc = bzalloc(sizeof(struct screen_capture));
+    atomic_init(&sc->capture_failed, false);
+    atomic_init(&sc->frame_ready, false);
+    if (pthread_mutex_init(&sc->mutex, NULL) != 0) {
+        bfree(sc);
+        return NULL;
+    }
 
     sc->source = source;
     sc->audio_only = true;
     sc->audio_capture_type = (unsigned int) obs_data_get_int(settings, "type");
 
-    os_sem_init(&sc->shareable_content_available, 1);
+    if (os_sem_init(&sc->shareable_content_available, 1) != 0)
+        goto fail;
     screen_capture_build_content_list(sc, sc->audio_capture_type == ScreenCaptureAudioDesktopStream);
-
-    sc->capture_delegate = [[ScreenCaptureDelegate alloc] init];
-    sc->capture_delegate.sc = sc;
 
     sc->display = CGMainDisplayID();
 
     sc->application_id = [[NSString alloc] initWithUTF8String:obs_data_get_string(settings, "application")];
-    pthread_mutex_init(&sc->mutex, NULL);
 
     if (!init_audio_screen_stream(sc))
         goto fail;
@@ -240,10 +207,13 @@ static bool reactivate_capture(obs_properties_t *props __unused, obs_property_t 
         return false;
     }
 
-    destroy_audio_screen_stream(sc);
+    screen_capture_stop_stream(sc);
     sc->capture_failed = false;
-    init_audio_screen_stream(sc);
-    obs_property_set_enabled(property, false);
+    if (!init_audio_screen_stream(sc)) {
+        screen_capture_stop_stream(sc);
+        sc->capture_failed = true;
+    }
+    obs_property_set_enabled(property, sc->capture_failed);
     return true;
 }
 
@@ -259,25 +229,16 @@ API_AVAILABLE(macos(13.0)) static obs_properties_t *sck_audio_capture_properties
     obs_property_list_add_int(capture_type, obs_module_text("DesktopAudioCapture"), 0);
     obs_property_list_add_int(capture_type, obs_module_text("ApplicationAudioCapture"), 1);
 
-    obs_property_set_modified_callback2(capture_type, audio_capture_method_changed, data);
-
     obs_property_t *app_list = obs_properties_add_list(props, "application", obs_module_text("Application"),
                                                        OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
-    obs_property_t *reactivate =
-        obs_properties_add_button2(props, "reactivate_capture", obs_module_text("SCK.Restart"), reactivate_capture, sc);
-    obs_property_set_enabled(reactivate, sc->capture_failed);
+    obs_property_set_visible(app_list, false);
 
     if (sc) {
-        switch (sc->audio_capture_type) {
-            case 0: {
-                obs_property_set_visible(app_list, false);
-                break;
-            }
-            case 1: {
-                obs_property_set_visible(app_list, true);
-                break;
-            }
-        }
+        obs_property_set_modified_callback2(capture_type, audio_capture_method_changed, sc);
+        obs_property_t *reactivate = obs_properties_add_button2(
+            props, "reactivate_capture", obs_module_text("SCK.Restart"), reactivate_capture, sc);
+        obs_property_set_enabled(reactivate, sc->capture_failed);
+        obs_property_set_visible(app_list, sc->audio_capture_type == ScreenCaptureAudioApplicationStream);
     }
 
     return props;
@@ -290,11 +251,14 @@ API_AVAILABLE(macos(13.0)) static void sck_audio_capture_update(void *data, obs_
     ScreenCaptureAudioStreamType capture_type = (ScreenCaptureAudioStreamType) obs_data_get_int(settings, "type");
     NSString *application_id = [[NSString alloc] initWithUTF8String:obs_data_get_string(settings, "application")];
 
-    destroy_audio_screen_stream(sc);
+    screen_capture_stop_stream(sc);
     sc->audio_capture_type = capture_type;
     [sc->application_id release];
     sc->application_id = application_id;
-    init_audio_screen_stream(sc);
+    if (!init_audio_screen_stream(sc)) {
+        screen_capture_stop_stream(sc);
+        sc->capture_failed = true;
+    }
 }
 
 #pragma mark - obs_source_info

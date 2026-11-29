@@ -3,7 +3,9 @@
 #include "AppName.hpp"
 
 #include "core/Logger.hpp"
+#ifdef HARPIA_HAVE_YTDLP
 #include "../editor/ytdlp/YtDlp.hpp"
+#endif
 
 #include "UiIcons.hpp"
 #include "UiText.hpp"
@@ -41,6 +43,10 @@
 #include "core/Remuxer.hpp"
 #include "core/RecordingParts.hpp"
 #include "platform/CameraAccess.hpp"
+#if defined(__APPLE__)
+#include "platform/mac/MacCapture.hpp"
+#include <obs-defs.h>
+#endif
 #include "platform/ForegroundWatcher.hpp"
 #include "core/ObsContext.hpp"
 #include "library/AudioCard.hpp"
@@ -164,6 +170,7 @@ MainWindow::MainWindow(ObsContext &obs, PresetStore &presets, QString defaultFol
 
 	ownPid_ = (uint64_t)QCoreApplication::applicationPid();
 
+#ifdef HARPIA_HAVE_YTDLP
 	// Is yt-dlp on this machine? Asked once, here, so the editor's Add menu can
 	// offer "Video from URL…" or not without a process per menu open. The
 	// answer is in the log either way.
@@ -175,6 +182,7 @@ MainWindow::MainWindow(ObsContext &obs, PresetStore &presets, QString defaultFol
 	else
 		Logger::instance().log(LogLevel::Info,
 				       "yt-dlp not found; Video from URL is off (Settings > Downloads)");
+#endif
 
 	// Saved capture regions (global; shared across presets).
 	regionStore_ = std::make_unique<RegionStore>(presets_.configDir());
@@ -1044,8 +1052,10 @@ void MainWindow::finishStartup()
 
 	// Bring the capture source up now so the first record is instant. This is
 	// the biggest single item here and the reason the window comes first.
+#if !defined(__APPLE__)
 	obs_.resetVideo(canvasSize_.width(), canvasSize_.height(), activePreset().fps);
 	capture_.startCapture(activePreset().monitorIndex, activePreset().showMouseCursor);
+#endif
 
 	refreshRecentList();
 	refreshReadiness();
@@ -1461,6 +1471,12 @@ QScreen *MainWindow::resolveScreenForMonitor(int monitorIndex) const
 	if (screens.isEmpty())
 		return nullptr;
 
+#if defined(__APPLE__)
+	const auto displays = mac_capture::displays();
+	if (!displays.empty())
+		return displays[clampMonitorIndex(monitorIndex, int(displays.size()))].screen;
+#endif
+
 #if defined(_WIN32)
 	// The overlay/crop origin must sit on the SAME physical monitor OBS captures.
 	// Qt's screen order and OBS's monitor list order are independent on Windows,
@@ -1590,7 +1606,14 @@ void MainWindow::armVideoPipeline()
 		fps = qMin(fps, 15);
 
 	// Output size == base size (native, no downscale).
+#if defined(__APPLE__)
+	if (obs_.resetVideo(baseW, baseH, fps, baseW, baseH) != OBS_VIDEO_SUCCESS) {
+		capture_.stopCapture();
+		return;
+	}
+#else
 	obs_.resetVideo(baseW, baseH, fps, baseW, baseH);
+#endif
 
 	// Capture the selected display. A custom region either crops it or is
 	// positioned by the scene transform -- see regionByTransform_. The
@@ -1624,13 +1647,26 @@ void MainWindow::startRecording()
 		return;
 	}
 
-	const Preset &preset = activePreset();
-	const AutoSplitSettings split = recordingSplitSettings();
-
 	// The video pipeline. Also run at countdown start (beginRecordFlow), where
 	// its cost hides behind the countdown; the calls inside dedupe, so this
 	// second pass is nearly free when a countdown already armed everything.
 	armVideoPipeline();
+
+#if defined(__APPLE__)
+	if (recordMode() != RecordMode::AudioOnly) {
+		if (capture_.source())
+			primeMultiArea();
+		waitForMacCaptureFrame(QDeadlineTimer(5000));
+		return;
+	}
+#endif
+	startArmedRecording();
+}
+
+void MainWindow::startArmedRecording()
+{
+	const Preset &preset = activePreset();
+	const AutoSplitSettings split = recordingSplitSettings();
 
 	// Build the context tokens the clock can't supply, then expand once so the
 	// screen and webcam files share a base name.
@@ -1670,6 +1706,10 @@ void MainWindow::startRecording()
 		if (!tmp.mkpath(QStringLiteral("."))) {
 			QMessageBox::warning(this, QStringLiteral("Could not start the recording"),
 				QStringLiteral("Could not create the temporary recording folder:\n%1").arg(tmp.absolutePath()));
+#if defined(__APPLE__)
+			restoreAreaHome();
+			capture_.stopCapture();
+#endif
 			starting_ = false;
 			updateButtons();
 			return;
@@ -1684,7 +1724,9 @@ void MainWindow::startRecording()
 
 	// The first frame should already be the area under the mouse, not area 1
 	// for the quarter second until the state tick arms the switcher.
+#if !defined(__APPLE__)
 	primeMultiArea();
+#endif
 	logRecordingSetup("recording attempt after framing");
 	if (recordMode() != RecordMode::AudioOnly) {
 		obs_.logVideoDiagnostics("recording attempt");
@@ -1697,6 +1739,9 @@ void MainWindow::startRecording()
 		if (split.enabled)
 			QDir().rmdir(tmp.absolutePath()); // only if empty; keep captured data
 		restoreAreaHome();
+#if defined(__APPLE__)
+		capture_.stopCapture();
+#endif
 		// The timer label gets overwritten by the next tick — the status bar
 		// keeps the failure visible (details are in the Error Logs).
 		statusBar()->showMessage(
@@ -1740,7 +1785,11 @@ void MainWindow::startRecording()
 	// Only: the preset's webcam switch survives a mode change, and "record
 	// audio only" that quietly writes a video of your face is a surprise
 	// nobody asked for.
-	if (preset.webcamEnabled && modeSupportsWebcam(recordMode())) {
+	bool recordWebcam = preset.webcamEnabled && modeSupportsWebcam(recordMode());
+#if defined(__APPLE__)
+	recordWebcam = recordWebcam && cameraAccessStatus() == CameraAccess::Allowed;
+#endif
+	if (recordWebcam) {
 		QString wcFolder = (preset.webcamUseCustomFolder && !preset.webcamFolder.empty())
 					   ? QString::fromStdString(preset.webcamFolder)
 					   : QString::fromStdString(preset.outputFolder);
@@ -1863,6 +1912,10 @@ void MainWindow::beginRecordFlow()
 		Logger::instance().flush();
 		return;
 	}
+#if defined(__APPLE__)
+	if (!prepareMacRecording())
+		return;
+#endif
 	if (!confirmDiskSpace())
 		return;
 
@@ -1870,18 +1923,135 @@ void MainWindow::beginRecordFlow()
 	if (cd > 0 && countdownOverlay_) {
 		countingDown_ = true;
 		countdownRemaining_ = cd;
+#if !defined(__APPLE__)
 		// Do the slow half NOW, behind the countdown, where it is invisible:
 		// rebuilding the video pipeline and (re)creating the capture source
 		// are the two multi-hundred-ms parts of starting. Both are idempotent
 		// -- startRecording() calls them again at zero and they early-out --
 		// so the zero-mark is left with essentially just obs_output_start.
 		armVideoPipeline();
+#endif
 		countdownOverlay_->start(cd, screenForActivePreset());
 		updateButtons();
 		return;
 	}
 	beginStart();
 }
+
+#if defined(__APPLE__)
+static void showMacPrivacySettings(QWidget *parent, const QString &permission, const QString &anchor)
+{
+	QMessageBox box(QMessageBox::Warning, QStringLiteral("Permission needed"),
+			QStringLiteral("Allow Harpia under System Settings › Privacy & Security › %1. "
+				       "Quit and reopen Harpia if macOS asks, then try recording again.")
+				.arg(permission),
+			QMessageBox::Close, parent);
+	auto *settings = box.addButton(QStringLiteral("Open System Settings"), QMessageBox::ActionRole);
+	box.exec();
+	if (box.clickedButton() == settings)
+		QDesktopServices::openUrl(QUrl(QStringLiteral("x-apple.systempreferences:com.apple.preference.security?")
+					      + anchor));
+}
+
+bool MainWindow::requestMacScreenAccess()
+{
+	if (mac_capture::requestScreenAccess())
+		return true;
+	showMacPrivacySettings(this, QStringLiteral("Screen & System Audio Recording"),
+			       QStringLiteral("Privacy_ScreenCapture"));
+	return false;
+}
+
+bool MainWindow::prepareMacRecording()
+{
+	using mac_capture::MediaPermission;
+	using mac_capture::PermissionStatus;
+	const Preset &preset = activePreset();
+	if ((recordMode() != RecordMode::AudioOnly || preset.recordDesktopAudio) && !requestMacScreenAccess())
+		return false;
+
+	auto request = [this](MediaPermission permission, bool required, const QString &name,
+			      const QString &anchor) {
+		const auto status = mac_capture::mediaPermissionStatus(permission);
+		if (status == PermissionStatus::Granted)
+			return true;
+		if (status == PermissionStatus::Denied) {
+			if (required)
+				showMacPrivacySettings(this, name, anchor);
+			return !required;
+		}
+
+		starting_ = true;
+		updateButtons();
+		const QPointer<MainWindow> window(this);
+		mac_capture::requestMediaPermission(permission, [window, name, anchor](bool granted) {
+			if (!window || !window->starting_)
+				return;
+			window->starting_ = false;
+			window->hwProbeMs_ = 0;
+			if (granted) {
+				window->beginRecordFlow();
+			} else {
+				window->refreshReadiness();
+				window->updateButtons();
+				showMacPrivacySettings(window, name, anchor);
+			}
+		});
+		return false;
+	};
+	if (!preset.micDeviceIds.empty() &&
+	    !request(MediaPermission::Microphone, true, QStringLiteral("Microphone"), QStringLiteral("Privacy_Microphone")))
+		return false;
+	if (preset.webcamEnabled && modeSupportsWebcam(recordMode()) &&
+	    !request(MediaPermission::Camera, false, QStringLiteral("Camera"), QStringLiteral("Privacy_Camera")))
+		return false;
+
+	// Reopen desktop audio after a lost ScreenCaptureKit stream or a permission change.
+	audio_.setDesktopEnabled(false);
+	audio_.setDesktopEnabled(preset.recordDesktopAudio);
+	if (preset.recordDesktopAudio && audio_.pcCaptures().empty()) {
+		QMessageBox::warning(this, QStringLiteral("Could not start system audio"),
+				     QStringLiteral("Check Screen & System Audio Recording access in System Settings. "
+						    "You can also turn off PC Audio to record without desktop sound."));
+		return false;
+	}
+	for (const auto &id : preset.micDeviceIds) {
+		audio_.setMicEnabled(id, true);
+		if (!audio_.micEnabled(id)) {
+			QMessageBox::warning(this, QStringLiteral("Could not start the microphone"),
+					     QStringLiteral("Check microphone access and the selected input device."));
+			return false;
+		}
+	}
+	if (preset.webcamEnabled)
+		refreshWebcamRow();
+	return true;
+}
+
+void MainWindow::waitForMacCaptureFrame(QDeadlineTimer deadline)
+{
+	if (!starting_)
+		return;
+
+	const auto status = capture_.displayCaptureStatus();
+	if (status == DisplayCaptureStatus::Ready) {
+		startArmedRecording();
+		return;
+	}
+	if (status == DisplayCaptureStatus::Waiting && !deadline.hasExpired()) {
+		QTimer::singleShot(50, this, [this, deadline]() { waitForMacCaptureFrame(deadline); });
+		return;
+	}
+
+	restoreAreaHome();
+	capture_.stopCapture();
+	starting_ = false;
+	updateButtons();
+	QMessageBox::warning(this, QStringLiteral("Could not start screen capture"),
+			     QStringLiteral("Harpia received no frame from the selected display. Check the display "
+					    "and Screen & System Audio Recording access, then try again."));
+}
+#endif
 
 // Ask before recording onto a nearly-full drive. Not a block: it is the user's
 // disk and they may know something we do not -- a short take, a drive about to
@@ -2683,6 +2853,19 @@ void MainWindow::refreshWebcamRow()
 		// Explain *why* there are no cameras: plugin missing / privacy / none.
 		QString warn;
 		QString tip;
+#if defined(__APPLE__)
+		if (!WebcamRecorder::supported()) {
+			warn = QStringLiteral("Webcam capture plugin could not load");
+			tip = QStringLiteral("Launch Harpia from the assembled Harpia.app bundle.");
+		} else if (cameraAccessStatus() != CameraAccess::Allowed) {
+			warn = QStringLiteral("Camera permission needed");
+			tip = QStringLiteral("Press Record to request permission, or allow Harpia in "
+					     "System Settings › Privacy & Security › Camera.");
+		} else {
+			warn = QStringLiteral("Webcam not found");
+			tip = QStringLiteral("Connect a camera and close apps that may be using it.");
+		}
+#else
 		if (!WebcamRecorder::supported()) {
 			warn = QStringLiteral("Webcam capture unavailable in this build");
 			tip = QStringLiteral("The camera plugin (win-dshow) isn't loaded. Install the "
@@ -2696,6 +2879,7 @@ void MainWindow::refreshWebcamRow()
 			tip = QStringLiteral("Connect a camera that isn't already in use by another app. "
 					     "If it still doesn't appear, check Windows camera privacy settings.");
 		}
+#endif
 		webcamWarn_->setText(warn);
 		webcamWarn_->setToolTip(tip);
 		webcamWarn_->setVisible(true);
@@ -2819,6 +3003,15 @@ void MainWindow::refreshReadiness()
 
 	// --- Display / region ---
 	const int monitorCount = hwMonitorCount_;
+#if defined(__APPLE__)
+	if (modeUsesVideoEncoder(recordMode()) && monitorCount == 0) {
+		warnings.push_back({QStringLiteral("No display is available for capture."), nullptr, QString()});
+	}
+	if ((modeUsesVideoEncoder(recordMode()) || p.recordDesktopAudio) && !mac_capture::screenAccessGranted()) {
+		warnings.push_back({QStringLiteral("Allow Screen & System Audio Recording to capture on macOS."),
+				    [this]() { requestMacScreenAccess(); }, QStringLiteral("Allow capture"), false});
+	}
+#endif
 	if (monitorCount > 0 && p.monitorIndex >= monitorCount) {
 		warnings.push_back({QStringLiteral("The selected monitor is no longer available."),
 				    [this]() { editActivePreset(); }, QStringLiteral("Choose display")});
@@ -3338,11 +3531,13 @@ void MainWindow::applyLiveCapture()
 	if (recorder_.isRecording())
 		return; // don't disturb an in-progress capture
 
-	const Preset &p = activePreset();
 	// The capture source is always the selected display (+ optional region crop);
 	// "Record only one application" only selects the focus-pause target and never
 	// changes what is captured.
+#if !defined(__APPLE__)
+	const Preset &p = activePreset();
 	capture_.startCapture(p.monitorIndex, p.showMouseCursor);
+#endif
 	capture_.setRegion(currentRegion_);
 	updateRegionToolVisibility();
 }
@@ -4179,6 +4374,14 @@ void MainWindow::closeEvent(QCloseEvent *event)
 			countdownOverlay_->stop();
 		countingDown_ = false;
 	}
+
+#if defined(__APPLE__)
+	if (starting_ && !recorder_.isRecording() && recStartMs_ == 0) {
+		starting_ = false;
+		restoreAreaHome();
+		capture_.stopCapture();
+	}
+#endif
 
 	if (recorder_.isRecording() || starting_ || stopping_) {
 		if (!closePending_) {
@@ -5207,6 +5410,15 @@ void MainWindow::tickState()
 	if (webcam_.stopPending())
 		webcam_.reap();
 
+#if defined(__APPLE__)
+	if (recorder_.isRecording() && !stopping_ && recordMode() != RecordMode::AudioOnly &&
+	    capture_.displayCaptureStatus() == DisplayCaptureStatus::Failed) {
+		blog(LOG_ERROR, "[harpia] macOS screen capture stopped during recording");
+		statusBar()->showMessage(QStringLiteral("Screen capture stopped. Harpia is saving the recording."), 10000);
+		beginStop();
+	}
+#endif
+
 	if (!recorder_.isRecording()) {
 		if (recStartMs_ != 0) {
 			// Recording just ended — reset the timer accounting.
@@ -5229,6 +5441,10 @@ void MainWindow::tickState()
 			if (screenBorder_)
 				screenBorder_->hideBorder();
 			webcam_.stop();
+#if defined(__APPLE__)
+			restoreAreaHome();
+			capture_.stopCapture();
+#endif
 			focusPaused_ = false;
 			targetExe_.clear();
 			stopping_ = false; // finalize complete

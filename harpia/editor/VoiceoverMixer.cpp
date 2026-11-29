@@ -310,6 +310,7 @@ std::vector<float> atempoStretch(const std::vector<float> &in, double speed)
 }
 } // namespace
 
+#ifdef HARPIA_HAVE_XA1
 void VoiceoverMixer::decodePreview(AVIOContext &input, qint64 maxMs,
 				  const std::function<bool(const float *, size_t)> &consume)
 {
@@ -331,6 +332,7 @@ void VoiceoverMixer::decodePreview(AVIOContext &input, qint64 maxMs,
 	decodeFloat(fmt, size_t(*frames) * kCh, consume);
 	avformat_close_input(&fmt);
 }
+#endif
 
 bool VoiceoverMixer::decodeToWav(const QString &inPath, const QString &outWav, double speed)
 {

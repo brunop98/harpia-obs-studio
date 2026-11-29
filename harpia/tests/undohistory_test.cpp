@@ -10,6 +10,7 @@
 //   * An Inspector-style edit (nudge, through clipsChanged) is undoable too.
 #include "editor/VideoEditorWindow.hpp"
 #include "editor/timeline/TimelineView.hpp"
+#include "support/ContextMenu.hpp"
 
 #include <QApplication>
 #include <QElapsedTimer>
@@ -20,6 +21,7 @@
 #include <QPushButton>
 #include <QShortcut>
 #include <QThread>
+#include <QTimer>
 
 #include <cstdio>
 
@@ -385,6 +387,57 @@ int main(int argc, char **argv)
 			ok(tv->selectionState().individual && tv->selectedPairs().size() == 1,
 			   "Redo keeps individual selection");
 		}
+	}
+
+	std::printf("\n-- force ripple with transitions --\n");
+	{
+		TimelineModel before = m;
+		before.tracks[0].clips[0].outStartMs = 3000;
+		before.tracks[0].clips[1].outStartMs = 400;
+		before.tracks[0].clips[2].outStartMs = 1100;
+		before.tracks.append(m.tracks[0]);
+		tv->setModelAndCommit(before);
+		TlSelection selection;
+		selection.track = 0;
+		selection.clip = 2;
+		selection.transition = true;
+		tv->setSelectionState(selection);
+		settle(60);
+
+		QObject menuDriver;
+		QTimer::singleShot(0, &menuDriver, [&]() {
+			auto *menu = tv->findChild<QMenu *>(QStringLiteral("timelineTrackMenu"));
+			if (!menu)
+				return;
+			auto *ripple = test_menu::openSubmenu(menu, QStringLiteral("Ripple"));
+			for (QAction *action : ripple->actions()) {
+				if (action->text() != QStringLiteral("Force ripple (remove gaps and transitions)") ||
+				    !action->isEnabled())
+					continue;
+				ripple->setActiveAction(action);
+				QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+				QApplication::sendEvent(ripple, &enter);
+				break;
+			}
+			if (menu->isVisible())
+				test_menu::dismiss(menu);
+		});
+		const QPoint at(15, tv->clipRectForTest(0, 1).center().y());
+		QMouseEvent right(QEvent::MouseButtonPress, QPointF(at), tv->mapToGlobal(at), Qt::RightButton,
+		                  Qt::RightButton, Qt::NoModifier);
+		QApplication::sendEvent(tv, &right);
+		settle(60);
+
+		TimelineModel packed = before;
+		packed.tracks[0].clips[0].outStartMs = 2400;
+		packed.tracks[0].clips[2].outStartMs = 1400;
+		ok(tv->model() == packed, "the menu closes gaps and overlaps on that video lane, preserving the clips");
+		ok(!tv->transitionSelected() && tv->selectedClip() == 2, "the removed transition's incoming clip stays selected");
+		ok(tv->forceRipple(0, true) == 0, "running it again has nothing to do");
+		undo();
+		ok(tv->model() == before && tv->selectionState() == selection, "one Ctrl+Z restores the gap and transition");
+		redo();
+		ok(tv->model() == packed && !tv->transitionSelected(), "one Ctrl+Y reapplies the whole edit");
 	}
 
 	std::printf("\n%s\n", failures ? "FAILURES" : "ALL PASSED (0 failures)");

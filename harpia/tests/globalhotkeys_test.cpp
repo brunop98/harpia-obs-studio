@@ -25,13 +25,15 @@ int main(int argc, char **argv)
 	std::setvbuf(stdout, nullptr, _IONBF, 0);
 	QCoreApplication app(argc, argv);
 
-	std::printf("\n-- the defaults, byte for byte --\n");
+	std::printf("\n-- recording and zoom bindings --\n");
 	{
 		const WinHotkey f9 = winHotkeyFor(QKeySequence(QStringLiteral("F9")));
 		std::printf("     F9 -> mods=0x%X vk=0x%X\n", f9.mods, f9.vk);
 		ok(f9.valid && f9.mods == 0 && f9.vk == 0x78, "F9 is VK_F9 (0x78), no modifiers");
 		const WinHotkey f10 = winHotkeyFor(QKeySequence(QStringLiteral("F10")));
 		ok(f10.valid && f10.vk == 0x79, "F10 is VK_F9+1 -- the F block is contiguous");
+		const WinHotkey f4 = winHotkeyFor(QKeySequence(QStringLiteral("F4")));
+		ok(f4.valid && f4.mods == 0 && f4.vk == 0x73, "F4 is VK_F4 (0x73), no modifiers");
 	}
 
 	std::printf("\n-- modifiers combine, in Win32's own bit values --\n");

@@ -10,7 +10,9 @@
 #include "ColorField.hpp"
 #include "InfoHint.hpp"
 #include "SystemSettingsWidget.hpp"
+#ifdef HARPIA_HAVE_YTDLP
 #include "../editor/ytdlp/YtDlpSettingsWidget.hpp"
+#endif
 #include "core/CaptureManager.hpp"
 #include "core/EncoderFactory.hpp"
 #include "core/WebcamRecorder.hpp"
@@ -1166,6 +1168,22 @@ PresetEditorDialog::PresetEditorDialog(const Preset &preset, AudioManager &audio
 	camStatus->setWordWrap(true);
 	QString statusText;
 	QString statusColor;
+#if defined(__APPLE__)
+	if (!WebcamRecorder::supported()) {
+		statusText = QStringLiteral("The camera plugin could not load. Launch Harpia from Harpia.app.");
+		statusColor = QStringLiteral("#e5484d");
+	} else if (cameraAccessStatus() != CameraAccess::Allowed) {
+		statusText = QStringLiteral("Press Record with the webcam enabled to request camera access. "
+					    "You can also allow Harpia in System Settings › Privacy & Security › Camera.");
+		statusColor = QStringLiteral("#d29922");
+	} else if (cams.empty()) {
+		statusText = QStringLiteral("No cameras detected. Connect a webcam or close apps that may be using it.");
+		statusColor = QStringLiteral("#d29922");
+	} else {
+		statusText = QStringLiteral("%1 camera(s) detected.").arg(cams.size());
+		statusColor = QStringLiteral("#3fb950");
+	}
+#else
 	if (!WebcamRecorder::supported()) {
 		statusText = QStringLiteral(
 			"Webcam capture is not available in this build. Install the Visual Studio "
@@ -1192,6 +1210,7 @@ PresetEditorDialog::PresetEditorDialog(const Preset &preset, AudioManager &audio
 			"> Camera settings and ensure desktop apps are allowed to access the camera.");
 		statusColor = QStringLiteral("#d29922");
 	}
+#endif
 	camStatus->setText(statusText);
 	camStatus->setStyleSheet(QStringLiteral("color:%1;").arg(statusColor));
 	camStatus->setOpenExternalLinks(true); // the ATL install link opens in the browser
@@ -1392,6 +1411,7 @@ PresetEditorDialog::PresetEditorDialog(const Preset &preset, AudioManager &audio
 	v->addStretch(1);
 	addPage(QStringLiteral("Advanced"), advancedPage);
 
+#ifdef HARPIA_HAVE_YTDLP
 	// ===== Downloads (yt-dlp) =====
 	// Not a preset setting -- it is about the machine, not the recording -- but
 	// this is where people look for settings, and a page that saves as you
@@ -1402,6 +1422,7 @@ PresetEditorDialog::PresetEditorDialog(const Preset &preset, AudioManager &audio
 		v->addStretch(1);
 		addPage(QStringLiteral("Downloads"), dlPage);
 	}
+#endif
 
 	// ===== System =====
 	// Also about the machine: the graphics card on two-GPU laptops. Only where

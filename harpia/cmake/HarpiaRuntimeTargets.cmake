@@ -37,28 +37,21 @@ function(harpia_add_runtime_dependencies target)
   endforeach()
 endfunction()
 
-# A renderer's own POST_BUILD copy does not run again if only the staged DLL
-# is deleted. On Windows run this inexpensive copy whenever the recorder is
-# built, including when its executable and renderer are already up to date.
-# Other platforms keep their existing bundle/install layout.
+# Refresh the Windows renderer even when its own POST_BUILD copy is skipped.
+# Remove legacy OBS OpenGL files from runtime directories reused for packaging.
 function(harpia_stage_graphics_runtime target directory)
-  set(_graphics_targets "")
-  set(_commands COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}")
-  foreach(_renderer libobs-d3d11 libobs-opengl)
-    if(TARGET ${_renderer})
-      list(APPEND _graphics_targets ${_renderer})
-      list(APPEND _commands COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-           "$<TARGET_FILE:${_renderer}>" "${directory}")
-    endif()
-  endforeach()
-  if(_graphics_targets)
-    add_custom_target(
-      ${target}-graphics-runtime
-      ${_commands}
-      DEPENDS ${_graphics_targets}
-      COMMENT "Staging Harpia graphics modules"
-      VERBATIM
-    )
-    add_dependencies(${target} ${target}-graphics-runtime)
+  if(NOT TARGET libobs-d3d11)
+    return()
   endif()
+
+  add_custom_target(
+    ${target}-graphics-runtime
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:libobs-d3d11>" "${directory}"
+    COMMAND "${CMAKE_COMMAND}" -E rm -f "${directory}/libobs-opengl.dll" "${directory}/libobs-opengl.pdb"
+    DEPENDS libobs-d3d11
+    COMMENT "Staging Harpia Direct3D 11 renderer"
+    VERBATIM
+  )
+  add_dependencies(${target} ${target}-graphics-runtime)
 endfunction()

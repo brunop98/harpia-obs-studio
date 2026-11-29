@@ -51,6 +51,7 @@ public:
 	static QString importsDir();
 
 	const QUrl &address() const { return address_; }
+	QUrl activeAddress() const;
 	const QList<QSslCertificate> &certificates() const { return certificates_; }
 	const QString &certificateName() const { return certificateName_; }
 	const QString &password() const { return password_; }
@@ -61,7 +62,7 @@ public:
 	void discover();
 
 	QNetworkReply *search(const SearchOptions &options, int offset);
-	Page readPage(QNetworkReply &reply, Failure &failure) const;
+	Page readPage(QNetworkReply &reply, int offset, Failure &failure) const;
 
 	// Snapshots the selected URL and credentials for a decoder with its own network manager.
 	ReadPreviewRange previewSource(const AudioLibRemoteServerSound &sound) const;
@@ -90,6 +91,7 @@ private:
 	bool storeConnection(const QUrl &address, const QList<QSslCertificate> &certificates, const QString &password,
 			     const QString &certificateName, bool autoDiscover, const QByteArray &deviceKey);
 	void probeDevice(const QUrl &address, const QString &hostname, const QByteArray &deviceKey);
+	void discoverWifi();
 	void finishDiscovery(bool connected, const QString &status);
 	QNetworkReply *get(const QUrl &url, const QString &operation);
 	static QNetworkReply *get(QNetworkAccessManager &network, const QUrl &url, const QString &operation,
@@ -101,6 +103,7 @@ private:
 	QString password_;
 	QByteArray deviceKey_;
 	bool autoDiscover_ = true;
+	bool usingUsb_ = false;
 	QString discoveryStatus_;
 	QNetworkAccessManager network_;
 	QNetworkAccessManager discoveryNetwork_;

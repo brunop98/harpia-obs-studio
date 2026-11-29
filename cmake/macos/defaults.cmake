@@ -33,9 +33,3 @@ list(APPEND CMAKE_IGNORE_PREFIX_PATH "/opt/homebrew" "/usr/local")
 set(OBS_LIBRARY_DESTINATION "lib")
 set(OBS_INCLUDE_DESTINATION "include/obs")
 set(OBS_CMAKE_DESTINATION "lib/cmake")
-
-configure_file(
-  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/macos/resources/package.applescript"
-  "${CMAKE_CURRENT_BINARY_DIR}/package.applescript"
-  @ONLY
-)

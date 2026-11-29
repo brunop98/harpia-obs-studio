@@ -22,7 +22,14 @@
     "all" to build the whole solution.
 
 .PARAMETER Reconfigure
-    Run CMake configure again even if build_x64/CMakeCache.txt already exists.
+    Run CMake configure again for the selected build directory.
+
+.PARAMETER WithoutXa1
+    Build without the XA1 remote audio integration in build_x64_no_xa1.
+
+.PARAMETER WithoutYtDlp
+    Build without yt-dlp video downloads in build_x64_no_ytdlp.
+    Use both switches to build in build_x64_no_xa1_no_ytdlp.
 
 .EXAMPLE
     .\harpia\scripts\Build-Harpia.ps1
@@ -30,6 +37,9 @@
 
 .EXAMPLE
     .\harpia\scripts\Build-Harpia.ps1 -Configuration Release -Reconfigure
+
+.EXAMPLE
+    .\harpia\scripts\Build-Harpia.ps1 -WithoutXa1 -Package
 #>
 [CmdletBinding()]
 param(
@@ -41,9 +51,11 @@ param(
     [string] $Generator = '',
     [switch] $Run,
     # After building, assemble a self-contained distributable folder
-    # (build_x64/dist/Harpia) with the exe, all runtime DLLs, the OBS plugins +
-    # data, and the Microsoft Visual C++ runtime, so it runs on a clean machine.
-    [switch] $Package
+    # (dist/Harpia under the selected build directory) with the exe, runtime DLLs,
+    # OBS plugins and data, and the Microsoft Visual C++ runtime.
+    [switch] $Package,
+    [switch] $WithoutXa1,
+    [switch] $WithoutYtDlp
 )
 
 $ErrorActionPreference = 'Stop'
@@ -54,7 +66,12 @@ if ($Package -and $Configuration -eq 'Debug') {
 
 # Repo root is two levels up from this script (harpia/scripts -> repo root).
 $RepoRoot = Resolve-Path -Path "$PSScriptRoot/../.."
-$BuildDir = Join-Path $RepoRoot 'build_x64'
+$buildDirectoryName = 'build_x64'
+if ($WithoutXa1) { $buildDirectoryName += '_no_xa1' }
+if ($WithoutYtDlp) { $buildDirectoryName += '_no_ytdlp' }
+$xa1Mode = if ($WithoutXa1) { 'OFF' } else { 'ON' }
+$ytDlpMode = if ($WithoutYtDlp) { 'OFF' } else { 'ON' }
+$BuildDir = Join-Path $RepoRoot $buildDirectoryName
 . "$PSScriptRoot/WindowsSdk.ps1"
 
 function Assert-Cmake {
@@ -138,7 +155,7 @@ try {
     if ($cacheExists -and $cachedGenerator -ne $selectedGenerator) {
         # CMake cannot switch generators in place. Preserve all previous output.
         $resolvedBuild = [IO.Path]::GetFullPath($BuildDir)
-        $expectedBuild = [IO.Path]::GetFullPath((Join-Path $RepoRoot 'build_x64'))
+        $expectedBuild = [IO.Path]::GetFullPath((Join-Path $RepoRoot $buildDirectoryName))
         if ($resolvedBuild -ne $expectedBuild -or
             ((Get-Item -LiteralPath $BuildDir).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw "Refusing to move unexpected build directory: $BuildDir"
@@ -149,16 +166,20 @@ try {
         $cacheExists = $false
     }
 
+    $configureFeatures = $cache['ENABLE_HARPIA_XA1'] -ne $xa1Mode -or
+        $cache['ENABLE_HARPIA_YTDLP'] -ne $ytDlpMode
     $plan = Get-HarpiaWindowsConfigurePlan -SourceRoot $RepoRoot -BuildDir $BuildDir `
-        -Generator $selectedGenerator -Sdk $sdk -Cache $cache -CacheExists $cacheExists -Reconfigure:$Reconfigure
+        -Generator $selectedGenerator -Sdk $sdk -Cache $cache -CacheExists $cacheExists `
+        -Reconfigure:($Reconfigure -or $configureFeatures)
     if ($plan.Fresh) {
         Write-Host '==> Refreshing the cached SDK/platform selection; existing build output is preserved.' -ForegroundColor Yellow
     }
     if ($plan.Configure) {
         Write-Host '==> Configuring (downloads Qt6/obs-deps on first run)...' -ForegroundColor Cyan
-        # No feature flags needed: the SRT/RIST output and the browser source
-        # these used to switch off are no longer in the tree.
-        $cfgArgs = $plan.Arguments
+        $cfgArgs = $plan.Arguments + @(
+            "-DENABLE_HARPIA_XA1:BOOL=$xa1Mode",
+            "-DENABLE_HARPIA_YTDLP:BOOL=$ytDlpMode"
+        )
         & cmake @cfgArgs
         if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
     }

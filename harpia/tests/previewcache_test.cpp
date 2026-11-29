@@ -83,6 +83,9 @@ int main(int argc, char **argv)
 		ok(k != timelineFrameSignature(m, 5133, r, L, 1), "another instant, another key");
 		ok(k != timelineFrameSignature(m, 5100, QSize(480, 270), L, 1), "another preview size, another key");
 		ok(k != timelineFrameSignature(m, 5100, r, L, 2), "a new generation (media, scripts, shaders), another key");
+		TimelineModel recolored = m;
+		recolored.backgroundColor = QColor(35, 68, 105);
+		ok(k != timelineFrameSignature(recolored, 5100, r, L, 1), "changing the canvas background invalidates the frame");
 
 		TimelineModel far = m;
 		far.tracks[0].clips[30].text.text = QStringLiteral("edited far away");

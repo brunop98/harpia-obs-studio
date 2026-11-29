@@ -279,6 +279,42 @@ int main(int argc, char **argv)
 		tv->deleteLater();
 	}
 
+	std::printf("\n-- hover previews empty track space --\n");
+	{
+		TimelineView *tv = build();
+		TimelineModel model = tv->model();
+		model.tracks[0].clips[0].srcEndMs = 4000;
+		TlTrack emptyTrack;
+		emptyTrack.kind = TlTrack::Kind::Video;
+		model.tracks.append(emptyTrack);
+		tv->setModel(model);
+		tv->setViewStartForTest(0);
+		tv->setPlayhead(1234);
+
+		QVector<qint64> hovered;
+		int ended = 0;
+		QObject::connect(tv, &TimelineView::hoverScrub, [&](qint64 ms) { hovered.append(ms); });
+		QObject::connect(tv, &TimelineView::hoverScrubEnded, [&]() { ++ended; });
+		const QPoint clip = tv->clipRectForTest(0, 0).center();
+		const QPoint gap(tv->xForMs(6500), clip.y());
+		const QPoint header = tv->headerToggleRectForTest(1, 0).center();
+		const QPoint emptyLane(tv->xForMs(7500), header.y());
+		moveTo(tv, clip, Qt::NoButton);
+		moveTo(tv, gap, Qt::NoButton);
+		moveTo(tv, emptyLane, Qt::NoButton);
+		ok(hovered == QVector<qint64>{tv->timeAtXForTest(clip.x()), tv->timeAtXForTest(gap.x()),
+					      tv->timeAtXForTest(emptyLane.x())} && ended == 0,
+		   "hover follows the cursor from a clip through a gap and onto an empty track");
+		ok(tv->playhead() == 1234, "hover leaves the playhead at its original time");
+		moveTo(tv, header, Qt::NoButton);
+		ok(hovered.size() == 3 && ended == 1, "moving onto a track header ends the preview");
+		moveTo(tv, gap, Qt::NoButton);
+		QEvent leave(QEvent::Leave);
+		QApplication::sendEvent(tv, &leave);
+		ok(hovered.size() == 4 && ended == 2, "leaving the timeline ends a preview started over a gap");
+		delete tv;
+	}
+
 	std::printf("\n-- a grab takes over wheel easing and keeps its original anchor --\n");
 	{
 		TimelineView *tv = build();

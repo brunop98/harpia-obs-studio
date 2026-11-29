@@ -3,8 +3,8 @@
 // What a composited frame depends on, as 16 bytes -- the key of the preview's
 // finished-frame cache (VideoEditorWindow::previewFrames_).
 //
-// The instant, the render and project sizes, a generation number the caller
-// bumps when media, scripts or shaders change, and for every picture track its
+// The instant, the render and project sizes, the background color, a generation
+// number the caller bumps when media, scripts or shaders change, and for every picture track its
 // kind and visibility plus the FULL saved form of each clip on screen at that
 // instant. clipToJson is what a project file keeps, which is by definition
 // everything a clip is, so no field can be forgotten here and later make the
@@ -12,7 +12,7 @@
 // edit at 1:00 leaves every cached frame at 0:10 valid.
 //
 // These are exactly the model fields TimelineCompositor::compose reads
-// (tracks' kind, hidden and clips); a new one there belongs here too.
+// (background color, tracks' kind, hidden and clips); a new one there belongs here too.
 
 #include "TimelineJson.hpp"
 
@@ -34,6 +34,7 @@ inline QByteArray timelineFrameSignature(const TimelineModel &m, qint64 outMs, Q
 	addInt(render.height());
 	addInt(logical.width());
 	addInt(logical.height());
+	addInt(m.backgroundColor.rgb());
 	addInt(generation);
 	for (int ti = 0; ti < m.tracks.size(); ++ti) {
 		const TlTrack &t = m.tracks[ti];

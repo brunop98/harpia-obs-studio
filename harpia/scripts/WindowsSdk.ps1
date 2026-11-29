@@ -85,7 +85,7 @@ function Read-HarpiaBuildCache([string] $Path) {
     $cache = @{}
     if (Test-Path -LiteralPath $Path -PathType Leaf) {
         foreach ($line in Get-Content -LiteralPath $Path) {
-            if ($line -match '^(CMAKE_GENERATOR|CMAKE_GENERATOR_PLATFORM|CMAKE_RC_COMPILER):[^=]*=(.*)$') {
+            if ($line -match '^(CMAKE_GENERATOR|CMAKE_GENERATOR_PLATFORM|CMAKE_RC_COMPILER|ENABLE_HARPIA_(?:XA1|YTDLP)):[^=]*=(.*)$') {
                 $cache[$Matches[1]] = $Matches[2]
             }
         }

@@ -1,127 +1,34 @@
-# macOS readiness audit
+# macOS readiness
 
-Audited 2026-10-24 against commit `2613c8fbc`. This is a source audit from a
-Linux environment; no native Mac build, permission flow or device test was run.
-The findings below distinguish confirmed implementation gaps from behavior that
-still needs testing on a Mac.
+The original source audit was run on 2026-10-24 against commit `2613c8fbc`.
+The recording and bundle changes below still need a native Mac build and a
+recording test with real displays and audio devices.
 
-Harpia has useful macOS dependencies and OBS capture plugins, but it is not
-ready to distribute as a reliable Mac recorder. The Qt/FFmpeg editor provides a
-reusable foundation. Recording, application deployment and several platform
-features need dedicated macOS work.
+## Recording and packaging
 
-## First-release blockers
-
-### 1. Build and deploy a complete Harpia application bundle
-
-**Confirmed gap.** [harpia/CMakeLists.txt](CMakeLists.txt#L23) creates a plain
-executable. The previous OBS app-bundle setup was removed from
-[the macOS helpers](../cmake/macos/helpers.cmake#L40). There is no Harpia
-`MACOSX_BUNDLE` setup, application Info.plist, Mac icon, dependency deployment or
-complete Mac packaging script. The runtime-target dependencies build plugins
-and helpers, but do not embed them in an application.
-
-Add a `Harpia.app` containing:
-
-- `Contents/MacOS`: Harpia and the `obs-ffmpeg-mux` helper.
-- `Contents/Frameworks`: libobs, the graphics module, Qt, FFmpeg and required
-  transitive libraries, with correct install names and relative RPATHs.
-- `Contents/PlugIns`: OBS `.plugin` bundles and their resources, plus the Qt
-  platform, image and multimedia plugins in locations Qt can discover.
-- Application resources, a Finder/Dock icon and the emoji pack. Align
-  [emoji lookup](editor/timeline/Emoji.cpp#L58) with the chosen bundle location.
-
-These locations matter at runtime: [libobs uses NSBundle](../libobs/obs-cocoa.m#L38)
-to locate plugins and its engine resources, and the
-[mux output](../plugins/obs-ffmpeg/obs-ffmpeg-mux.c#L274) expects its helper beside
-the executable. Harpia's extra
-[relative plugin registration](core/ObsContext.cpp#L72) should be removed or
-corrected; libobs already supplies a proper bundle-based path.
-
-Reuse the existing [Xcode signing settings](../cmake/macos/xcode.cmake#L21),
-then add nested-code signing, notarization, stapling and a Harpia DMG/ZIP
-workflow. The remaining [DMG layout script](../cmake/macos/resources/package.applescript#L31)
-still refers to `OBS.app`. Verify an extracted download on a clean Mac without
-the build tools or development dependencies installed.
-
-### 2. Fix monitor probing, capture settings and stream readiness
-
-**Confirmed null-dereference path in source; not reproduced on a Mac.**
-[Monitor probing](core/CaptureManager.cpp#L65) calls
-`obs_get_source_properties("screen_capture")`.
-[libobs](../libobs/obs-source.c#L973) invokes the registered properties callback
-with `NULL`. The [SCK callback](../plugins/mac-capture/mac-sck-video-capture.m#L557)
-unconditionally reads `sc->capture_failed` before its null check. With that
-source registered, monitor probing can therefore crash before returning a list.
-
-Use native display/SCK enumeration or valid-instance source properties, and make
-the plugin callbacks safe for a null context. SCK populates its display lists
-through a live instance's
-[content callback](../plugins/mac-capture/mac-sck-video-capture.m#L527), so fixing
-the dereference or adding one key to the static probe is insufficient.
-
-**Additional confirmed settings mismatch.**
-[Display selection](core/CaptureManager.cpp#L43) probes `monitor_id`, `monitor`,
-`screen` and `display`; the Mac plugins expose `display_uuid`. Even after the
-crash is fixed, that mismatch prevents the chosen display from being supplied.
-The [SCK defaults](../plugins/mac-capture/mac-sck-video-capture.m#L393) leave the
-UUID empty; [display migration](../plugins/mac-capture/window-utils.m#L249)
-then resolves to display ID zero. [Stream initialization](../plugins/mac-capture/mac-sck-video-capture.m#L105)
-can report success while creating no stream for that invalid target. Current
-[readiness checks](ui/MainWindow.cpp#L2663) do not reject an empty display list,
-allowing a blank capture to appear ready once the earlier probing issue is
-resolved.
-
-Implement a Mac source-settings adapter that writes the display UUID, maps
-cursor visibility to `show_cursor` rather than the current
-[`capture_cursor`](core/CaptureManager.cpp#L198), and verifies permission plus
-an actual captured frame before declaring the recorder ready. Detect capture
-stream failure or revocation during a recording too.
-
-### 3. Add native permissions and recovery
-
-**Confirmed missing integration.** Harpia has no Mac application privacy plist
-or dedicated screen/microphone/camera permission workflow.
-[Camera authorization](platform/mac/MacCameraAccess.cpp#L5) always returns
-`Unknown`; some [camera help](ui/PresetEditorDialog.cpp#L1095) points users to
-Windows settings or Windows build components.
-
-Add a stable bundle identifier, camera and microphone usage descriptions,
-version-appropriate capture metadata and the capabilities needed by the chosen
-signing/distribution model. Implement native permission checks and requests,
-clear System Settings guidance, and recovery after denial, revocation and
-regrant. Request additional Accessibility/Input Monitoring permissions only
-for features that actually use the corresponding APIs. Test the signed app's
-behavior across updates so users do not continually lose permission identity.
-
-### 4. Connect native Mac system audio
-
-**Confirmed feature gap.** [AudioManager](core/AudioManager.cpp#L26) selects
-`coreaudio_output_capture`. That legacy source enumerates virtual audio devices
-such as BlackHole/Loopback/Soundflower; it does not directly capture ordinary
-Mac speaker output. See [its device filtering](../plugins/mac-capture/audio-device-enum.c#L8).
-
-The vendored plugin already exposes
-[`sck_audio_capture`](../plugins/mac-capture/mac-sck-audio-capture.m#L250) for
-desktop and application audio on macOS 13+. Integrate its settings, app bundle
-identifiers, audio routing and permission behavior into the recorder. The
-current per-app source is [Windows-specific](core/AppAudioSource.cpp#L304).
-The editor's [SystemAudioCapture](editor/SystemAudioCapture.cpp#L561) also
-returns unavailable off Windows, so it needs a Mac backend separately.
-The SCK audio properties callback has the same null-context assumption at
-`sc->capture_failed`; correct it before exposing native audio through a static
-properties probe.
-
-Preserve microphone capture through CoreAudio/Qt, prevent self-monitoring
-feedback or duplicate capture, and validate microphone/system audio sync and
-independent tracks. This requires more than replacing one source ID.
+- `cmake --build --preset macos` assembles
+  `build_macos/rundir/RelWithDebInfo/Harpia.app`. It embeds the Cocoa renderer,
+  both macOS capture plugins, OBS effects, Qt and FFmpeg dependencies, and the
+  muxing helper. Assembly checks the bundle's Mach-O library paths before
+  signing it and publishing it. See [build instructions](README.md#building-on-macos).
+- Monitor selection uses each Qt screen's native display UUID and passes it to
+  ScreenCaptureKit with the cursor setting. The recorder waits for a captured
+  frame before writing a file and saves the take if the capture stream stops.
+  The ScreenCaptureKit video and audio properties callbacks also handle static
+  queries with no source instance.
+- Harpia requests Screen Recording access when recording requires it and uses
+  the native microphone and camera prompts when the preset enables those
+  devices. The bundle has permission usage descriptions and a stable app ID.
+- PC Audio on macOS captures the system mix through ScreenCaptureKit. The
+  video source leaves audio to the dedicated source so it is included once.
+  Microphone input stays on CoreAudio. Per-app audio remains a Windows feature.
 
 ## Reliability and feature parity
 
 | Area | Evidence/status | Work needed |
 | --- | --- | --- |
 | Recording controls in output | [Controls](ui/RecorderControlsOverlay.cpp#L280) and [region frames](ui/RegionTool.cpp#L73) use Windows-only capture exclusion. Mac capture excludes no windows by default. | Add selective ScreenCaptureKit exclusions. Preserve intended mouse effects: excluding all Harpia windows would also remove the mouse-effect overlay. |
-| Retina and multiple displays | [Qt/OBS display mapping](ui/MainWindow.cpp#L1437) uses native identity on Windows but falls back to list order on Mac. DPR arithmetic exists; a universal Retina failure is not proven. | Map display UUID/native IDs to Qt screens. Test mixed scaling, negative coordinates, rearrangement, hot-plug and region cropping in physical pixels. |
+| Retina and multiple displays | [Native display mapping](platform/mac/MacCapture.mm) pairs each Qt screen with its display UUID. | Test mixed scaling, negative coordinates, rearrangement, hot-plug and region cropping in physical pixels. |
 | Window picking/capture/follow | [MacWindowList](platform/mac/MacWindowList.cpp#L10) is a stub; [native window capture selection](core/CaptureManager.cpp#L31) returns null on Mac. | Implement native window enumeration/identity and OBS/SCK source settings, or explicitly disable unsupported modes. |
 | Focus auto-pause | [MacForegroundWatcher](platform/mac/MacForegroundWatcher.cpp#L5) returns no process. | Implement foreground app tracking, stable app identity and pause/resume handling. |
 | Global recording shortcuts | [GlobalHotkeys](core/GlobalHotkeys.cpp#L110) falls back to focused-window shortcuts outside Windows. | Add a Mac global-hotkey backend, conflict handling and native key labels; test F-key/system shortcut conflicts. |
@@ -142,34 +49,15 @@ migration is necessary for the supported OS versions and performance goals.
 
 ## Build policy and validation
 
-Choose the support policy before implementing compatibility layers:
-
-- **Recommended first target: native Apple Silicon, macOS 13 or newer.** The
-  current [preset](../CMakePresets.json#L45) targets macOS 12.0, but its selected
-  [`screen_capture` source](core/CaptureManager.cpp#L18) is only registered from
-  [12.5](../plugins/mac-capture/mac-sck-common.m#L3), and native SCK audio is
-  [registered from 13.0](../plugins/mac-capture/plugin-main.c#L22). Supporting
-  earlier versions requires explicit video/audio fallbacks and limitations.
-- The [toolchain checks](../cmake/macos/compilerconfig.cmake#L8) require the
-  Xcode generator and Xcode/macOS SDK **26.5**. Provision that toolchain or
-  deliberately review and retarget those requirements against the APIs in this
-  checkout. The build SDK requirement is separate from the runtime OS minimum.
-- Universal dependency archives do not make Harpia universal. The current
-  preset builds one architecture. If Intel support is desired, build/test an
-  Intel artifact or universal2 app and verify every embedded binary's slices.
-- Verify the Mac dependency archive actually supplies required FFmpeg codecs
-  and filters: editor/share MP4 uses libx264/AAC; WebM additionally needs VP9.
-  Missing codecs are a validation risk, not a demonstrated archive defect.
-
-On a Mac with the required toolchain, the existing starting point is:
-
-```sh
-cmake --preset macos -DCMAKE_OSX_ARCHITECTURES=arm64
-cmake --build build_macos --config RelWithDebInfo --target harpia-recorder
-```
-
-These commands build the current targets; the application deployment work above
-is still required to produce a distributable.
+- Harpia targets macOS 13 and later. The pinned Qt Core framework requires
+  macOS 13. Building uses the Xcode generator and the macOS 26.5 SDK or newer.
+  The SDK requirement is separate from the runtime minimum.
+- Start with a native-architecture build. The dependency archives are
+  universal, and the application follows the requested Xcode architecture.
+  Validate each architecture you plan to distribute.
+- Confirm the available FFmpeg codecs in the assembled app. H.264 via x264 is
+  the baseline for recording. Editor and share formats have additional codec
+  and filter requirements.
 
 Add native macOS build/package CI and a portable test runner. The existing
 [A/V runner](tests/run_avsync.sh#L177) uses `nproc` and GNU linker group flags
@@ -196,19 +84,6 @@ Release acceptance should include:
    49 MB parts; verify actual codecs and durations.
 8. Recent projects, relinking Windows-created projects, downloaded URL media,
    helper discovery, native shortcuts, Finder reveal and Trash.
-
-## Suggested implementation order
-
-1. Establish the native Mac build and a deployed `.app` with stable identity,
-   dependencies, permission metadata and a basic recording smoke test.
-2. Fix the monitor-probing crash path, display/cursor settings, stream readiness
-   and native permissions; get a reliable screen-plus-microphone recording.
-3. Integrate SCK system/application audio and fix display mapping and overlay
-   exclusion. Add VideoToolbox for sustained recording performance.
-4. Validate/fix editor GPU and audio-device behavior, helper discovery and
-   Keychain storage; implement or clearly gate the remaining platform features.
-5. Complete automated/native test coverage and signed/notarized distribution
-   validation before advertising Mac support.
 
 Existing pieces to retain include Mac idle detection, the CoreAudio microphone
 and AVCapture webcam source IDs, Qt/FFmpeg editor logic, writable

@@ -13,6 +13,8 @@
 #include <QLabel>
 #include <QToolTip>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 using namespace harpia;
@@ -53,7 +55,13 @@ int main(int argc, char **argv)
 	// The whole point. A scale that sets the field the font is not using leaves
 	// the size untouched, and everything downstream still "passes".
 	ok(afterPx < beforePx, "the base font is smaller than the platform default");
-	ok(tipPx < afterPx, "and tooltips are smaller again than body text");
+	const QFont tip = QToolTip::font();
+	if (before.pointSizeF() > 0.0)
+		ok(qFuzzyCompare(tip.pointSizeF(), std::max(6.5, before.pointSizeF() * 0.96)),
+		   "tooltip point size uses 96% of the platform font");
+	else
+		ok(tip.pixelSize() == std::max(9, int(std::lround(before.pixelSize() * 0.96))),
+		   "tooltip pixel size uses 96% of the platform font");
 
 	// A QFont carries either a point size or a pixel size; the untouched one
 	// reads -1. Scaling must not have swapped which is in use.

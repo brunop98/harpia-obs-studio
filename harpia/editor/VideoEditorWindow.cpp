@@ -61,7 +61,7 @@
 #include "RecentProjects.hpp"
 #include "ProxyMedia.hpp"
 #include "LevelMeter.hpp"
-#include "SceneDetector.hpp"
+#include "SceneSplitDialog.hpp"
 #include "AudioPreview.hpp"
 #include "TimelineAudio.hpp"
 #include "TimelineOverview.hpp"
@@ -78,7 +78,9 @@
 #include "MediaFiles.hpp"
 #include "ClipboardPaste.hpp"
 #include "LinkDownload.hpp"
+#ifdef HARPIA_HAVE_XA1
 #include "audio_lib_remote_server/AudioLibRemoteServerBrowser.hpp"
+#endif
 #include "../ui/WheelGuard.hpp"
 #include "script/TransformScript.hpp"
 #include "component/ShaderComponent.hpp"
@@ -99,8 +101,10 @@
 #include "tts/TtsEngine.hpp"
 #include "tts/TtsText.hpp"
 #include "timeline/MotionPath.hpp"
+#ifdef HARPIA_HAVE_YTDLP
 #include "ytdlp/UrlDownloadDialog.hpp"
 #include "ytdlp/YtDlp.hpp"
+#endif
 #include "../ui/UrlDragList.hpp"
 #include "timeline/KeyframeEditor.hpp"
 #include "CanvasFit.hpp"
@@ -1056,6 +1060,7 @@ VideoEditorWindow::VideoEditorWindow(const QString &inPath, const QStringList &l
 	connect(timelineView_, &TimelineView::filesDropped, this,
 		&VideoEditorWindow::onFilesDroppedOnTimeline);
 	connect(timelineView_, &TimelineView::locateSourceRequested, this, &VideoEditorWindow::locateProjectSource);
+#ifdef HARPIA_HAVE_XA1
 	connect(timelineView_, &TimelineView::remoteAudioDropped, this,
 		[this](const AudioLibRemoteServerSound &sound, int track, int newTrackAt, qint64 outMs) {
 			const quint64 generation = projectLoadGeneration_;
@@ -1064,6 +1069,7 @@ VideoEditorWindow::VideoEditorWindow(const QString &inPath, const QStringList &l
 					importRemoteTimelineSound(sound, track, newTrackAt, outMs);
 			});
 		});
+#endif
 	connect(timelineView_, &TimelineView::randomizeSelectionRequested, this,
 		[this]() { randomizeClips(/*selectedOnly=*/true); });
 	// Sounds for events, from the clip and lane menus.
@@ -1076,6 +1082,7 @@ VideoEditorWindow::VideoEditorWindow(const QString &inPath, const QStringList &l
 	connect(timelineView_, &TimelineView::beatsRequested, this, &VideoEditorWindow::openBeatDetection);
 	connect(timelineView_, &TimelineView::respeakRequested, this, &VideoEditorWindow::respeakSentence);
 	connect(timelineView_, &TimelineView::slipRequested, this, &VideoEditorWindow::openSlip);
+	connect(timelineView_, &TimelineView::autoSplitRequested, this, &VideoEditorWindow::openAutoSplit);
 	// Fit to selection (Text to speech) follows what is selected.
 	connect(timelineView_, &TimelineView::selectionChanged, this, [this]() { updateTtsFitTarget(); });
 	connect(timelineView_, &TimelineView::freezeSoundsRequested, this, &VideoEditorWindow::freezeSounds);
@@ -1382,8 +1389,7 @@ VideoEditorWindow::VideoEditorWindow(const QString &inPath, const QStringList &l
 		const bool expanded = s.value(QStringLiteral("editor/audioExpanded"), false).toBool();
 		auto apply = [audioHeader, audioBody](bool on) {
 			audioBody->setVisible(on);
-			audioHeader->setText(
-				QStringLiteral("Audio — voiceover track and mix"));
+			audioHeader->setText(QStringLiteral("Audio"));
 			audioHeader->setIcon(
 				uiIcon(on ? Glyph::ChevronDown : Glyph::ChevronRight, 12));
 		};
@@ -1495,20 +1501,24 @@ VideoEditorWindow::VideoEditorWindow(const QString &inPath, const QStringList &l
 		"Put audio on its own timeline track \u2014 a source's own audio, an imported file, "
 		"or an empty track"));
 	connect(addAudioAct_, &QAction::triggered, this, &VideoEditorWindow::onAddAudioClicked);
+#ifdef HARPIA_HAVE_XA1
 	addMenu->addAction(QStringLiteral("XA1 Audio…"), this, &VideoEditorWindow::openRemoteAudio);
+#endif
 	addImageAct_ = addMenu->addAction(QStringLiteral("Image\u2026"));
 	addImageAct_->setToolTip(
 		QStringLiteral("Place a still image (logo, arrow, callout) on the timeline"));
 	connect(addImageAct_, &QAction::triggered, this, &VideoEditorWindow::addImageClip);
-	// Only when yt-dlp was found at startup: an entry that can only fail is
-	// worse than none. Settings has a Downloads page to point at a copy.
+#ifdef HARPIA_HAVE_YTDLP
+	// Offer the action when the executable is available. Settings > Downloads
+	// can point Harpia at a copy.
 	if (YtDlp::available()) {
-		addUrlAct_ = addMenu->addAction(QStringLiteral("Video from URL\u2026"));
-		addUrlAct_->setToolTip(QStringLiteral(
+		auto *addUrl = addMenu->addAction(QStringLiteral("Video from URL\u2026"));
+		addUrl->setToolTip(QStringLiteral(
 			"Paste a link, check what it is, pick a quality, and yt-dlp downloads it onto the "
 			"timeline at the playhead."));
-		connect(addUrlAct_, &QAction::triggered, this, &VideoEditorWindow::openUrlDownload);
+		connect(addUrl, &QAction::triggered, this, &VideoEditorWindow::openUrlDownload);
 	}
+#endif
 	// Ctrl+V does this too, but pasting a screenshot, a song or a link straight
 	// onto the timeline is not something anyone tries unprompted -- so it gets
 	// an entry, greyed out when there is nothing on the clipboard to place.
@@ -1726,8 +1736,7 @@ VideoEditorWindow::VideoEditorWindow(const QString &inPath, const QStringList &l
 		content->setAutoFillBackground(false);
 		scroll->setWidget(content);
 		auto *lay = new QVBoxLayout(content);
-		lay->setContentsMargins(10, 6, 10, 8);
-		lay->setSpacing(6);
+		insTabLayouts_.append(lay);
 		insTabs_->addTab(scroll, title);
 		return lay;
 	};
@@ -1747,11 +1756,8 @@ VideoEditorWindow::VideoEditorWindow(const QString &inPath, const QStringList &l
 	// strip that changes shape as you work is a strip you cannot aim at.
 	clipEmpty_ = new QLabel(QStringLiteral("Select a clip to see its properties."), this);
 	clipEmpty_->setWordWrap(true);
-	clipEmpty_->setStyleSheet(QStringLiteral("color:#7f858e; padding:10px 2px;"));
+	clipEmpty_->setStyleSheet(QStringLiteral("color:#7f858e;"));
 	insLayout->addWidget(clipEmpty_);
-	// The Dev panel tunes the inspector's margins through this; the clip tab is
-	// the one with the rows it is talking about.
-	insContentLayout_ = insLayout;
 
 	// Come back to the tab you were last on, like the Dev panel does.
 	{
@@ -1816,6 +1822,11 @@ VideoEditorWindow::VideoEditorWindow(const QString &inPath, const QStringList &l
 	});
 
 	// ---- Source range (its own tab) --------------------------------------
+	srcEmpty_ = new QLabel(QStringLiteral("Select a clip to see where it comes from."), this);
+	srcEmpty_->setWordWrap(true);
+	srcEmpty_->setStyleSheet(QStringLiteral("color:#7f858e;"));
+	srcLayout->addWidget(srcEmpty_);
+
 	inspTitle_ = new QLabel(QString(), this);
 	inspTitle_->setStyleSheet(QStringLiteral("color:#c8ccd4;"));
 	inspTitle_->setWordWrap(true);
@@ -1852,12 +1863,6 @@ VideoEditorWindow::VideoEditorWindow(const QString &inPath, const QStringList &l
 	inspHint_->setWordWrap(true);
 	inspHint_->setStyleSheet(QStringLiteral("color:#7f858e;"));
 	srcLayout->addWidget(inspHint_);
-	// Nothing selected is a state this tab has to say out loud too: five dashes
-	// under a heading look like a clip whose numbers failed to load.
-	srcEmpty_ = new QLabel(QStringLiteral("Select a clip to see where it comes from."), this);
-	srcEmpty_->setWordWrap(true);
-	srcEmpty_->setStyleSheet(QStringLiteral("color:#7f858e; padding:10px 2px;"));
-	srcLayout->addWidget(srcEmpty_);
 	srcLayout->addStretch(1);
 	buildSoundsTab(sndLayout);
 
@@ -1881,9 +1886,10 @@ VideoEditorWindow::VideoEditorWindow(const QString &inPath, const QStringList &l
 	// Every operation is applied to EVERY selected clip, in one edit and so one
 	// undo step. There is no single-clip path: one clip is the case where the
 	// selection has one member, which is what stops the two drifting apart.
-	connect(componentPanel_, &ComponentPanel::propertyEdited, this,
-		[this](const QString &t, int o, const QString &key, const QVariant &v) {
-			editSharedComponent(t, o, [&](ComponentInstance &ci) {
+	const auto editComponentProperties = [this](const QString &t, int o, const PropBag &values) {
+		editSharedComponent(t, o, [&](ComponentInstance &ci) {
+			for (auto value = values.cbegin(); value != values.cend(); ++value) {
+				const QString &key = value.key();
 				// An ANIMATED property is driven by its keys, so writing the
 				// static value would be overwritten on the next frame and the
 				// control would look dead. Write the key at the playhead.
@@ -1892,24 +1898,34 @@ VideoEditorWindow::VideoEditorWindow(const QString &inPath, const QStringList &l
 					const qint64 t0 = componentEditTimeFor(ci);
 					const ComponentType *ty = ComponentRegistry::instance().find(t);
 					const PropDef *pd = ty ? defFor(*ty, key) : nullptr;
-					const double kv = pd ? propKeyValue(*pd, v) : v.toDouble();
-					for (PropKey &pk : *k)
-						if (std::abs(pk.tMs - t0) <= 1) {
-							pk.v = kv;
-							return;
-						}
-					PropKey pk;
-					pk.tMs = t0;
-					pk.v = kv;
-					k->append(pk);
+					const double kv = pd ? propKeyValue(*pd, value.value()) : value->toDouble();
+					const auto here = std::find_if(k->begin(), k->end(), [t0](const PropKey &pk) {
+						return std::abs(pk.tMs - t0) <= 1;
+					});
+					if (here != k->end()) {
+						here->v = kv;
+						continue;
+					}
+					k->append(PropKey{t0, kv});
 					std::sort(k->begin(), k->end(),
 						  [](const PropKey &a, const PropKey &b) {
 							  return a.tMs < b.tMs;
 						  });
-					return;
+				} else {
+					ci.props.insert(key, value.value());
 				}
-				ci.props.insert(key, v);
-			});
+			}
+		});
+	};
+	connect(componentPanel_, &ComponentPanel::propertyEdited, this,
+		[editComponentProperties](const QString &t, int o, const QString &key, const QVariant &v) {
+			editComponentProperties(t, o, {{key, v}});
+		});
+	connect(componentPanel_, &ComponentPanel::propertiesEdited, this,
+		[this, editComponentProperties](const QString &t, int o, const PropBag &values) {
+			commitSnapshot();
+			editComponentProperties(t, o, values);
+			commitSnapshot();
 		});
 	connect(componentPanel_, &ComponentPanel::componentEnableChanged, this,
 		[this](const QString &t, int o, bool on) {
@@ -2081,20 +2097,23 @@ VideoEditorWindow::VideoEditorWindow(const QString &inPath, const QStringList &l
 			// drag in the preview does, rather than all landing on one value.
 			const QVector<QPair<int, int>> texts = selectedTextBatch();
 			const TlClip *clicked = timelineView_->selectedClipPtr();
+			const bool vertical = key == QStringLiteral("posY");
 			if (texts.size() >= 2 && clicked && key != QStringLiteral("opacity")) {
-				const TlTransform was = clicked->transformAt(timelinePlayheadMs());
+				const qint64 time = timelinePlayheadMs();
+				const TlTransform was = vertical ? previewClipTransform(*clicked, time) : clicked->transformAt(time);
 				const double from = key == QStringLiteral("posX")   ? was.posX
 						    : key == QStringLiteral("posY") ? was.posY
 						    : key == QStringLiteral("scale")
 							    ? was.scale
 							    : was.rotation;
 				timelineView_->editClips(texts, [&](TlClip &c) {
-					TlTransform tf = c.transformAt(timelinePlayheadMs());
+					TlTransform tf = vertical ? previewClipTransform(c, time) : c.transformAt(time);
 					if (key == QStringLiteral("posX"))
 						tf.posX += v - from;
-					else if (key == QStringLiteral("posY"))
+					else if (vertical) {
 						tf.posY += v - from;
-					else if (key == QStringLiteral("scale"))
+						c.text.verticalAlign = TlTextAlignManual;
+					} else if (key == QStringLiteral("scale"))
 						tf.scale = std::clamp(tf.scale * v / std::max(0.0001, from), 0.05, 20.0);
 					else if (key == QStringLiteral("rotation"))
 						tf.rotation += v - from;
@@ -2118,9 +2137,10 @@ VideoEditorWindow::VideoEditorWindow(const QString &inPath, const QStringList &l
 				TlTransform tf = shared;
 				if (key == QStringLiteral("posX"))
 					tf.posX = v;
-				else if (key == QStringLiteral("posY"))
+				else if (vertical) {
 					tf.posY = v;
-				else if (key == QStringLiteral("scale"))
+					c.text.verticalAlign = TlTextAlignManual;
+				} else if (key == QStringLiteral("scale"))
 					tf.scale = v;
 				else if (key == QStringLiteral("rotation"))
 					tf.rotation = v;
@@ -2211,6 +2231,7 @@ VideoEditorWindow::VideoEditorWindow(const QString &inPath, const QStringList &l
 				tf.rotation =
 					p.value(QStringLiteral("rotation"), base.rotation).toDouble();
 				tf.opacity = p.value(QStringLiteral("opacity"), base.opacity).toDouble();
+				c.text.verticalAlign = TlTextAlignManual;
 				c.setBaseTransform(tf);
 				// Same reasoning as above: keyframes would win over the pose
 				// the action just set, so Reset has to clear them to mean
@@ -2294,6 +2315,7 @@ VideoEditorWindow::VideoEditorWindow(const QString &inPath, const QStringList &l
 	connect(libraryList_, &QListWidget::itemDoubleClicked, this,
 		&VideoEditorWindow::onLibraryDoubleClicked);
 	srcTabs->addTab(libTab, QStringLiteral("Library"));
+#ifdef HARPIA_HAVE_XA1
 	remoteAudioBrowser_ = new AudioLibRemoteServerBrowser(QStringLiteral("Add at Playhead"), true, srcTabs);
 	connect(remoteAudioBrowser_, &AudioLibRemoteServerBrowser::soundChosen, this, [this](const AudioLibRemoteServerSound &sound) {
 		importRemoteTimelineSound(sound, -1, -1, timelinePlayheadMs());
@@ -2305,6 +2327,7 @@ VideoEditorWindow::VideoEditorWindow(const QString &inPath, const QStringList &l
 			soundPreview_->stop();
 	});
 	srcTabs->addTab(remoteAudioBrowser_, QStringLiteral("XA1 Audio"));
+#endif
 
 	sideLayout->addWidget(srcTabs, 1);
 	sideLayout->addWidget(
@@ -2787,9 +2810,9 @@ void VideoEditorWindow::applyInspectorParams(const EditorInspectorParams &p)
 	if (!inspector_)
 		return;
 	inspector_->setMinimumWidth(std::max(120, p.minWidth));
-	if (insContentLayout_) {
-		insContentLayout_->setContentsMargins(p.margin, p.spacing, p.margin, p.margin);
-		insContentLayout_->setSpacing(p.spacing);
+	for (QVBoxLayout *layout : insTabLayouts_) {
+		layout->setContentsMargins(p.margin, p.spacing, p.margin, p.margin);
+		layout->setSpacing(p.spacing);
 	}
 	// Every form inside the panel, wherever it was built — the clip transform,
 	// the text style, the audio levels, the script parameters.
@@ -2811,10 +2834,13 @@ void VideoEditorWindow::applyChrome(const EditorChromeParams &p)
 		setPowerSaving(false); // turned off while already saving: come back now
 	speedStep_ = (p.speedStep > 0.0) ? p.speedStep : 0.2;
 
-	if (p.buttonH > 0)
+	if (p.buttonH > 0) {
 		for (QPushButton *b : uiButtons_)
 			if (b)
 				b->setFixedHeight(p.buttonH);
+		previewQualityCombo_->setFixedHeight(p.buttonH);
+		layoutCombo_->setFixedHeight(p.buttonH);
+	}
 
 	if (cursorTimeLabel_)
 		cursorTimeLabel_->setStyleSheet(
@@ -3435,6 +3461,7 @@ void VideoEditorWindow::openRecordingLibrary()
 	libraryList_->setFocus(Qt::OtherFocusReason);
 }
 
+#ifdef HARPIA_HAVE_XA1
 void VideoEditorWindow::openRemoteAudio()
 {
 	if (!fullEdit())
@@ -3447,6 +3474,7 @@ void VideoEditorWindow::openRemoteAudio()
 	sourcesPanel_->activateWindow();
 	remoteAudioBrowser_->focusSearch();
 }
+#endif
 
 void VideoEditorWindow::showSourceFileMenu(QListWidget *list, const QPoint &pos)
 {
@@ -3860,6 +3888,7 @@ void VideoEditorWindow::onFilesDroppedOnTimeline(const QStringList &paths, int t
 	showTimelineFrame(timelinePlayheadMs());
 }
 
+#ifdef HARPIA_HAVE_XA1
 void VideoEditorWindow::importRemoteTimelineSound(const AudioLibRemoteServerSound &sound, int track, int newTrackAt, qint64 outMs)
 {
 	if (deferUntilLoaded([this, sound, track, newTrackAt, outMs]() {
@@ -3882,6 +3911,7 @@ void VideoEditorWindow::importRemoteTimelineSound(const AudioLibRemoteServerSoun
 	if (id >= 0)
 		addAudioClipFromSource(id, outMs, track, newTrackAt);
 }
+#endif
 
 std::optional<TlClip> VideoEditorWindow::mediaClipForFile(const QString &f, bool *isAudio)
 {
@@ -4250,7 +4280,9 @@ int VideoEditorWindow::pickSound(const QPoint &at, QString *name)
 		a->setData(QStringLiteral("s:%1").arg(es.id));
 	}
 	menu.addSeparator();
+#ifdef HARPIA_HAVE_XA1
 	QAction *remoteAudio = menu.addAction(QStringLiteral("Browse XA1 Audio…"));
+#endif
 	QAction *file = menu.addAction(QStringLiteral("Audio file…"));
 	file->setToolTip(QStringLiteral("Any mp3, wav, ogg, m4a or flac on this computer."));
 	QAction *edit = menu.addAction(QStringLiteral("Edit sound library…"));
@@ -4262,19 +4294,23 @@ int VideoEditorWindow::pickSound(const QPoint &at, QString *name)
 		openSoundLibrary();
 		return -1;
 	}
-	if (chosen == file || chosen == remoteAudio) {
-		const QString f = chosen == remoteAudio
-			? AudioLibRemoteServerBrowser::chooseSound(this, QStringLiteral("Use Sound"))
-			: editor_dialogs::getOpenFileName(this, QStringLiteral("Choose a sound"),
-							  QFileInfo(inPath_).absolutePath(), audioOpenFilter());
+	const auto useAudioFile = [this, name](const QString &f, bool reuseSource) {
 		if (f.isEmpty())
 			return -1;
-		const EditorSource *have = chosen == remoteAudio ? sourceByPath(f, false) : nullptr;
+		const EditorSource *have = reuseSource ? sourceByPath(f, false) : nullptr;
 		const int id = have ? have->id : addAudioSource(f);
 		if (id >= 0 && name)
 			*name = QFileInfo(f).fileName();
 		return id;
-	}
+	};
+	if (chosen == file)
+		return useAudioFile(editor_dialogs::getOpenFileName(this, QStringLiteral("Choose a sound"),
+								 QFileInfo(inPath_).absolutePath(), audioOpenFilter()),
+				    false);
+#ifdef HARPIA_HAVE_XA1
+	if (chosen == remoteAudio)
+		return useAudioFile(AudioLibRemoteServerBrowser::chooseSound(this, QStringLiteral("Use Sound")), true);
+#endif
 	const QString d = chosen->data().toString();
 	if (d.startsWith(QLatin1String("l:"))) {
 		const QString n = d.mid(2);
@@ -4299,14 +4335,6 @@ void VideoEditorWindow::openSoundLibrary()
 	dlg.setMinimumWidth(560);
 	dlg.resize(650, 480);
 	auto *v = new QVBoxLayout(&dlg);
-	auto *intro = new QLabel(
-		QStringLiteral("The sounds every rule and Sound component picks from. Point a slot at a file "
-			       "of your own and it changes everywhere that slot is used, in every project. "
-			       "Reset goes back to the built-in sound."),
-		&dlg);
-	intro->setWordWrap(true);
-	intro->setStyleSheet(QStringLiteral("color:#9a9fa8;"));
-	v->addWidget(intro);
 	auto *scroll = new QScrollArea(&dlg);
 	scroll->setWidgetResizable(true);
 	scroll->setFrameShape(QFrame::NoFrame);
@@ -4397,12 +4425,12 @@ void VideoEditorWindow::openSoundLibrary()
 	auto *btns = new QHBoxLayout;
 	auto *add = new QPushButton(QStringLiteral("Add sound…"), &dlg);
 	add->setToolTip(QStringLiteral("A new named slot with a file of yours, e.g. Riser or Notification."));
-	const auto addFile = [&](const QString &f, bool fromRemote) {
+	const auto addFile = [&](const QString &f, bool preferUnusedName) {
 		if (f.isEmpty())
 			return;
 		const QString base = QFileInfo(f).completeBaseName();
 		QString suggestedName = base;
-		if (fromRemote) {
+		if (preferUnusedName) {
 			lib = SoundLibrary::load();
 			for (int n = 2; const SoundSlot *slot = SoundLibrary::find(lib, suggestedName); ++n) {
 				if (slot->file == f)
@@ -4431,12 +4459,18 @@ void VideoEditorWindow::openSoundLibrary()
 		addFile(editor_dialogs::getOpenFileName(&dlg, QStringLiteral("Add a sound"), {}, audioOpenFilter()),
 			false);
 	});
+	btns->addWidget(add);
+#ifdef HARPIA_HAVE_XA1
 	auto *addRemote = new QPushButton(QStringLiteral("Add from XA1…"), &dlg);
 	connect(addRemote, &QPushButton::clicked, &dlg, [&]() {
 		addFile(AudioLibRemoteServerBrowser::chooseSound(&dlg, QStringLiteral("Add to Sound Library")), true);
 	});
-	btns->addWidget(add);
 	btns->addWidget(addRemote);
+#endif
+	btns->addWidget(questionHelp(QStringLiteral("Sound library help"),
+		QStringLiteral("<p>The sounds every rule and Sound component picks from. Point a slot at a file "
+			       "of your own and it changes everywhere that slot is used, in every project. "
+			       "Reset goes back to the built-in sound.</p>"), &dlg));
 	btns->addStretch(1);
 	auto *close = new QPushButton(QStringLiteral("Close"), &dlg);
 	close->setDefault(true);
@@ -4692,17 +4726,6 @@ void VideoEditorWindow::showSoundsTab()
 void VideoEditorWindow::buildSoundsTab(QVBoxLayout *into)
 {
 	soundsLayout_ = into;
-	auto *intro = new QLabel(
-		QStringLiteral("A sound that plays whenever a kind of thing happens: every transition, "
-			       "every image or caption that appears, every typing caption. Each rule "
-			       "places its clips on a locked Sounds lane and places them again whenever "
-			       "the timeline changes, so a caption added later gets its sound too.\n\n"
-			       "Right-click a clip, or inside a transition, for “Sound when this "
-			       "appears”."),
-		this);
-	intro->setWordWrap(true);
-	intro->setStyleSheet(QStringLiteral("color:#9a9fa8;"));
-	into->addWidget(intro);
 
 	auto *top = new QHBoxLayout;
 	auto *libBtn = new QPushButton(QStringLiteral("Sound library…"), this);
@@ -4747,6 +4770,12 @@ void VideoEditorWindow::buildSoundsTab(QVBoxLayout *into)
 			SoundPresets::remove(d.mid(4));
 	});
 	top->addWidget(presetBtn);
+	top->addWidget(questionHelp(QStringLiteral("Sound rules help"), QStringLiteral(
+		"<p>A sound that plays whenever a kind of thing happens: every transition, "
+		"every image or caption that appears, every typing caption. Each rule "
+		"places its clips on a locked Sounds lane and places them again whenever "
+		"the timeline changes, so a caption added later gets its sound too.</p>"
+		"<p>Right-click a clip, or inside a transition, for “Sound when this appears”.</p>"), this));
 	top->addStretch(1);
 	into->addLayout(top);
 
@@ -5125,16 +5154,11 @@ void VideoEditorWindow::syncClipTags()
 
 void VideoEditorWindow::buildTagsSection(QVBoxLayout *into)
 {
-	QWidget *body = addSection(into, QStringLiteral("Tags"), true);
-	auto *v = qobject_cast<QVBoxLayout *>(body->layout());
-	auto *intro = new QLabel(
-		QStringLiteral("Labels for clips: “intro”, “callout”, “b-roll”. A "
+	QWidget *body = addSection(into, QStringLiteral("Tags"), true,
+		QStringLiteral("<p>Labels for clips: “intro”, “callout”, “b-roll”. A "
 			       "sound rule can fire on a tag. Tag a clip from its right-click menu or the "
-			       "Clip tab."),
-		body);
-	intro->setWordWrap(true);
-	intro->setStyleSheet(QStringLiteral("color:#9a9fa8;"));
-	v->addWidget(intro);
+			       "Clip tab.</p>"));
+	auto *v = qobject_cast<QVBoxLayout *>(body->layout());
 	tagsList_ = new QWidget(body);
 	auto *ll = new QVBoxLayout(tagsList_);
 	ll->setContentsMargins(0, 0, 0, 0);
@@ -5921,9 +5945,15 @@ QString VideoEditorWindow::scriptsDirPath()
 			static const QSet<QString> kShippedBefore = {
 				// tutorial-zoom
 				QStringLiteral("50b80228b02fcda7a9560dc4258e80f15a930a0d"),
-				// zoom-in (v0.1.131, then v0.1.124)
+				// zoom-in (previous presets with LF or CRLF, then older releases)
+				QStringLiteral("631d9a524aa2ba624826305615955552558bc66a"),
+				QStringLiteral("a606802cea528191ba268ab8fc63652fe6f74a5d"),
+				QStringLiteral("ae7073e2ec9f38fdc644b74a62405d74a45a8b29"),
+				QStringLiteral("bb3c452578693dbf17632821ef8d73dd68e918ab"),
 				QStringLiteral("9fbe7e0da22a52bdea20450471851e3e9a4d2493"),
+				QStringLiteral("7364403999042ee4c463ed4b606f383560f37cc4"),
 				QStringLiteral("477848758b167f01e04326f4eb424159c6b0adfa"),
+				QStringLiteral("053fd18733bc726351126bb06d40424452c5053f"),
 				// fade-in-out
 				QStringLiteral("8b357f0a220c370b064b366c6c938bf4c87f2e0e"),
 				// shake
@@ -6205,10 +6235,12 @@ void VideoEditorWindow::fitInspectorToWidth()
 	}
 }
 
-QWidget *VideoEditorWindow::addSection(QVBoxLayout *into, const QString &title, bool expanded)
+QWidget *VideoEditorWindow::addSection(QVBoxLayout *into, const QString &title, bool expanded, const QString &help)
 {
 	// Remembered per title: see InspectorSection.
 	auto *sec = new InspectorSection(title, QStringLiteral("project/") + title, expanded, this);
+	if (!help.isEmpty())
+		sec->addHeaderHelp(help);
 	into->addWidget(sec);
 	return sec->body();
 }
@@ -6370,9 +6402,7 @@ void VideoEditorWindow::buildProjectInspector(QVBoxLayout *into)
 	form->addRow(mkKey(QStringLiteral("Autosave")), pjAutosave_);
 	v->addLayout(form);
 
-	// ---- Output format: resolution + frame rate --------------------------
-	// Editable, unlike the rest of this section, because these two decide what
-	// the preview and the export actually produce.
+	// ---- Project output ---------------------------------------------------
 	auto *fmtHdr = new QLabel(QStringLiteral("Output"), this);
 	fmtHdr->setStyleSheet(QStringLiteral("font-weight:bold; color:#e8eaed; margin-top:6px;"));
 	v->addWidget(fmtHdr);
@@ -6432,6 +6462,26 @@ void VideoEditorWindow::buildProjectInspector(QVBoxLayout *into)
 	pjFpsSpin_->setSuffix(QStringLiteral(" fps"));
 	pjFpsSpin_->setKeyboardTracking(false);
 	fmt->addRow(mkKey(QString()), pjFpsSpin_);
+
+	pjBackgroundButton_ = new QPushButton(this);
+	pjBackgroundButton_->setObjectName(QStringLiteral("projectBackgroundButton"));
+	pjBackgroundButton_->setToolTip(QStringLiteral(
+		"Choose the color behind clips and in gaps in Full Editing previews and exports."));
+	fmt->addRow(mkKey(QStringLiteral("Background")), pjBackgroundButton_);
+	connect(pjBackgroundButton_, &QPushButton::clicked, this, [this]() {
+		const QColor current = timelineView_->model().backgroundColor;
+		const QColor picked = editor_dialogs::getColor(current, this, QStringLiteral("Project background"),
+							      QColorDialog::DontUseNativeDialog);
+		if (!picked.isValid())
+			return;
+		const QColor color = QColor::fromRgb(picked.rgb());
+		if (color == current)
+			return;
+		commitSnapshot();
+		timelineView_->editModel([color](TimelineModel &model) { model.backgroundColor = color; });
+		syncProjectBackgroundControl();
+	});
+	syncProjectBackgroundControl();
 
 	pjAspect_ = mkVal();
 	fmt->addRow(mkKey(QStringLiteral("Aspect")), pjAspect_);
@@ -6572,6 +6622,19 @@ void VideoEditorWindow::buildProjectInspector(QVBoxLayout *into)
 	if (sf >= 1.0 && sf <= 240.0)
 		projFps_ = sf;
 	syncProjectFormatControls();
+}
+
+void VideoEditorWindow::syncProjectBackgroundControl()
+{
+	const QColor color = timelineView_->model().backgroundColor;
+	QPixmap swatch(16, 16);
+	swatch.fill(color);
+	QPainter painter(&swatch);
+	painter.setPen(pjBackgroundButton_->palette().color(QPalette::Mid));
+	painter.drawRect(0, 0, swatch.width() - 1, swatch.height() - 1);
+	painter.end();
+	pjBackgroundButton_->setIcon(QIcon(swatch));
+	pjBackgroundButton_->setText(color == Qt::black ? QStringLiteral("Black") : color.name().toUpper());
 }
 
 // Push the current resolution/frame rate into the widgets, and work out
@@ -6929,19 +6992,18 @@ void VideoEditorWindow::buildSpotlightInspector(QVBoxLayout *into)
 	v->setContentsMargins(0, 6, 0, 0);
 	v->setSpacing(5);
 
-	// Both of these are rewritten by syncSpotlightInspector to name whichever
-	// of the two subjects is currently being edited.
-	spotHdr_ = new QLabel(QStringLiteral("Inverse Selection"), spotBox_);
-	spotHdr_->setStyleSheet(QStringLiteral("font-weight:bold; color:#e8eaed;"));
-	v->addWidget(spotHdr_);
-	v->addWidget(infoHint(QStringLiteral("Dim everything except the chosen areas — the tutorial "
-					     "spotlight. Renders identically in the export."),
-			      spotBox_),
-		     0, Qt::AlignLeft);
-	spotScopeHint_ = new QLabel(spotBox_);
-	spotScopeHint_->setWordWrap(true);
-	spotScopeHint_->setStyleSheet(QStringLiteral("color:#7f858e;"));
-	v->addWidget(spotScopeHint_);
+	auto *header = new QHBoxLayout;
+	auto *title = new QLabel(QStringLiteral("Inverse Selection — this clip"), spotBox_);
+	title->setWordWrap(true);
+	title->setStyleSheet(QStringLiteral("font-weight:bold; color:#e8eaed;"));
+	header->addWidget(title);
+	header->addWidget(questionHelp(QStringLiteral("Inverse Selection help"), QStringLiteral(
+		"<p>Dim everything except the chosen areas. The export uses the same spotlight.</p>"
+		"<p>These areas last as long as the selected effect clip and dim only the tracks below it. "
+		"Keyframes use clip time, so the animation moves with the clip. To dim the whole video, "
+		"extend the clip to the full length.</p>"), spotBox_));
+	header->addStretch(1);
+	v->addLayout(header);
 
 	spotOn_ = new QCheckBox(QStringLiteral("Enabled"), spotBox_);
 	v->addWidget(spotOn_);
@@ -7328,7 +7390,7 @@ ComponentPanel::View VideoEditorWindow::buildComponentView() const
 		};
 		pose.values = {
 			{QStringLiteral("posX"), gather(n, [&](int i) { return at(i).posX; })},
-			{QStringLiteral("posY"), gather(n, [&](int i) { return at(i).posY; })},
+			{QStringLiteral("posY"), gather(n, [&](int i) { return previewClipTransform(*clips[i], ph).posY; })},
 			{QStringLiteral("scale"), gather(n, [&](int i) { return at(i).scale; })},
 			{QStringLiteral("rotation"), gather(n, [&](int i) { return at(i).rotation; })},
 			{QStringLiteral("opacity"), gather(n, [&](int i) { return at(i).opacity; })}};
@@ -7795,19 +7857,6 @@ void VideoEditorWindow::syncSpotlightInspector()
 	const bool wasSyncing = syncingSpot_;
 	syncingSpot_ = true;
 
-	// Say which of the two this panel is pointed at. Without it the controls
-	// look identical in both cases and there is no way to tell whether you are
-	// about to dim the whole project or just one clip's stretch of it.
-	if (spotHdr_)
-		spotHdr_->setText(QStringLiteral("Inverse Selection — this clip"));
-	if (spotScopeHint_)
-		spotScopeHint_->setText(
-			QStringLiteral("These areas belong to the selected effect clip: they "
-				       "last as long as it does and dim only the tracks below "
-				       "it. Keyframes are in clip time, so moving the clip "
-				       "takes the animation with it. To dim the whole video, "
-				       "drag the clip out to the full length."));
-
 	spotOn_->setChecked(s.enabled);
 	spotInvert_->setChecked(s.invert);
 	spotDim_->setValue(s.dimOpacity);
@@ -8269,6 +8318,10 @@ void VideoEditorWindow::buildClipInspector(QVBoxLayout *into)
 			// line appears below, instead of the whole block creeping up
 			// to stay centred. Only an un-keyed caption is moved -- a keyed
 			// one has its position on the keys, which are not this edit's.
+			if (c.text.verticalAlign != TlTextAlignManual) {
+				c.text.text = t;
+				return;
+			}
 			const int oldH = TimelineCompositor::textNaturalSize(c.text, canvas).height();
 			c.text.text = t;
 			const int newH = TimelineCompositor::textNaturalSize(c.text, canvas).height();
@@ -8437,14 +8490,50 @@ void VideoEditorWindow::buildClipInspector(QVBoxLayout *into)
 		editTextStyle([on](TlClip &c) { c.text.textCase = on ? TlCaseTitle : TlCaseAsTyped; });
 	});
 
-	alignCombo_ = new QComboBox(textBox_);
-	alignCombo_->addItems({QStringLiteral("Left"), QStringLiteral("Centre"), QStringLiteral("Right")});
-	tForm->addRow(QStringLiteral("Align"), alignCombo_);
-	connect(alignCombo_, &QComboBox::currentIndexChanged, this, [this](int i) {
-		if (syncingClip_)
-			return;
-		editTextStyle([i](TlClip &c) { c.text.align = i; });
-	});
+	const auto addAlignmentRow = [&](const QString &label, int TlText::*field,
+					const QVector<QPair<Glyph, QString>> &options) {
+		auto *row = new QWidget(textBox_);
+		auto *layout = new QHBoxLayout(row);
+		layout->setContentsMargins(0, 0, 0, 0);
+		layout->setSpacing(4);
+		row->setStyleSheet(QStringLiteral(
+			"QToolButton{background:#2b2f36;border:1px solid #3a3f47;border-radius:4px;padding:3px 7px;}"
+			"QToolButton:hover{background:#363b44;}"
+			"QToolButton:checked{background:#315eac;border-color:#4c8dff;}"
+			"QToolButton:focus{border-color:#afc9ff;}"));
+		auto *buttons = new QButtonGroup(row);
+		for (int i = 0; i < options.size(); ++i) {
+			const auto &[icon, name] = options[i];
+			auto *button = new QToolButton(row);
+			button->setCheckable(true);
+			button->setIcon(uiIcon(icon, 16, QColor(QStringLiteral("#e8eaed"))));
+			button->setIconSize(QSize(16, 16));
+			button->setToolTip(name);
+			button->setAccessibleName(name);
+			buttons->addButton(button, i);
+			layout->addWidget(button);
+		}
+		buttons->button(TlText{}.*field)->setChecked(true);
+		layout->addStretch();
+		tForm->addRow(label, row);
+		connect(buttons, &QButtonGroup::idClicked, this, [this, field](int i) {
+			if (syncingClip_)
+				return;
+			commitSnapshot();
+			editTextStyle([field, i](TlClip &c) { c.text.*field = i; });
+			commitSnapshot();
+		});
+		return buttons;
+	};
+	alignButtons_ = addAlignmentRow(QStringLiteral("Align"), &TlText::align,
+		{{Glyph::AlignLeft, QStringLiteral("Align left")}, {Glyph::AlignCentre, QStringLiteral("Align centre")},
+		 {Glyph::AlignRight, QStringLiteral("Align right")}});
+	verticalAlignButtons_ = addAlignmentRow(QStringLiteral("Vertical align"), &TlText::verticalAlign,
+		{{Glyph::AlignManual, QStringLiteral("Use manual vertical position")},
+		 {Glyph::AlignTop, QStringLiteral("Align to top of video frame")},
+		 {Glyph::AlignMiddle, QStringLiteral("Align to middle of video frame")},
+		 {Glyph::AlignBottom, QStringLiteral("Align to bottom of video frame")}});
+	verticalAlignButtons_->setObjectName(QStringLiteral("textVerticalAlignment"));
 
 	textColorBtn_ = new QPushButton(textBox_);
 	tForm->addRow(QStringLiteral("Colour"), textColorBtn_);
@@ -8582,13 +8671,13 @@ void VideoEditorWindow::buildClipInspector(QVBoxLayout *into)
 		captionLaneTitle_ = new QLabel(captionLaneBox_);
 		captionLaneTitle_->setWordWrap(true);
 		captionLaneTitle_->setStyleSheet(QStringLiteral("font-weight:bold; color:#e8eaed;"));
-		lv->addWidget(captionLaneTitle_);
-		captionLaneNote_ = new QLabel(QStringLiteral(
-			"Every change below applies to all the captions on this lane at once; their words "
-			"stay their own. Click one caption to edit just that one."), captionLaneBox_);
-		captionLaneNote_->setWordWrap(true);
-		captionLaneNote_->setStyleSheet(QStringLiteral("color:#9aa0a6;"));
-		lv->addWidget(captionLaneNote_);
+		auto *header = new QHBoxLayout;
+		header->addWidget(captionLaneTitle_);
+		header->addWidget(questionHelp(QStringLiteral("Caption lane help"), QStringLiteral(
+			"<p>These controls change the style of every caption on this lane. "
+			"Click a caption to edit it individually.</p>"), captionLaneBox_), 0, Qt::AlignTop);
+		header->addStretch(1);
+		lv->addLayout(header);
 		auto *pf = new QFormLayout;
 		pf->setContentsMargins(0, 4, 0, 0);
 		pf->setHorizontalSpacing(8);
@@ -8618,6 +8707,8 @@ void VideoEditorWindow::buildClipInspector(QVBoxLayout *into)
 		// snap back to where it was on its next key.
 		const auto setPos = [this](bool horizontal, double frac) {
 			editTextStyle([horizontal, frac](TlClip &c) {
+				if (!horizontal)
+					c.text.verticalAlign = TlTextAlignManual;
 				(horizontal ? c.posX : c.posY) = frac;
 				for (TlKeyframe &k : c.keys)
 					(horizontal ? k.tf.posX : k.tf.posY) = frac;
@@ -9321,7 +9412,9 @@ void VideoEditorWindow::syncTextInspector(const TlClip &c)
 	fontSizeSpin_->setValue(c.text.fontPx);
 	boldChk_->setChecked(c.text.bold);
 	italicChk_->setChecked(c.text.italic);
-	alignCombo_->setCurrentIndex(std::clamp(c.text.align, 0, 2));
+	alignButtons_->button(std::clamp(c.text.align, 0, 2))->setChecked(true);
+	verticalAlignButtons_->button(std::clamp(c.text.verticalAlign, int(TlTextAlignManual),
+						 int(TlTextAlignBottom)))->setChecked(true);
 	titleCaseChk_->setChecked(c.text.textCase == TlCaseTitle);
 	outlineWSpin_->setValue(c.text.outlineWidth);
 	boxChk_->setChecked(c.text.boxEnabled);
@@ -9653,6 +9746,7 @@ void VideoEditorWindow::compareRandomClipOptions()
 	input.clip = *clip;
 	input.canvas = timelineCanvasSize();
 	input.fps = timelineFps();
+	input.backgroundColor = timelineView_->model().backgroundColor;
 	QSet<int> ids;
 	for (int k = 0; k < clip->clipOptions.size(); ++k) {
 		ids.insert(clip->clipOptionAt(k).sourceId);
@@ -10801,16 +10895,31 @@ void VideoEditorWindow::openSilenceTrim()
 
 void VideoEditorWindow::showAbout()
 {
+	const QString logDir = QString::fromStdString(Logger::instance().logDir());
+	const QString templatesDir = consoleTemplatesDir();
+	const auto displayPath = [](const QString &dir) { return QDir::toNativeSeparators(dir).toHtmlEscaped(); };
+
 	QMessageBox box(this);
 	box.setWindowTitle(QStringLiteral("About Harpia"));
 	box.setIconPixmap(QPixmap());
-	box.setText(QStringLiteral("<b>" HARPIA_APP_DISPLAY_NAME "</b>  v%1").arg(QString::fromUtf8(appVersion())));
+	box.setTextFormat(Qt::RichText);
+	box.setText(QStringLiteral("<b>" HARPIA_APP_DISPLAY_NAME "</b><br>Version %1")
+			    .arg(QString::fromUtf8(appVersion())));
+
+	const QString buildDate = QStringLiteral(__DATE__);
+	const QString buildTime = QStringLiteral(__TIME__);
+	QString overview = QStringLiteral("Screen recorder and editor.");
+	// Reproducible MSVC builds can supply placeholders in place of a timestamp.
+	if (buildDate != QStringLiteral("1") && buildTime != QStringLiteral("1"))
+		overview += QStringLiteral("<br>Built %1 %2.").arg(buildDate, buildTime);
+
 	box.setInformativeText(QStringLiteral(
-		"Built %1 %2.<br>Screen recorder and editor.<br><br>"
-		"Log folder: %3<br>Scripts: %4<br>Templates: %5")
-				       .arg(QStringLiteral(__DATE__), QStringLiteral(__TIME__),
-					    QDir::toNativeSeparators(QString::fromStdString(Logger::instance().logDir())),
-					    QDir::toNativeSeparators(scriptsDir_), QDir::toNativeSeparators(consoleTemplatesDir())));
+		"<p>%1</p>"
+		"<p><b>Log folder</b><br>%2</p>"
+		"<p><b>Scripts folder</b><br>%3</p>"
+		"<p><b>Templates folder</b><br>%4</p>")
+				       .arg(overview, displayPath(logDir), displayPath(scriptsDir_),
+					    displayPath(templatesDir)));
 	QPushButton *logs = box.addButton(QStringLiteral("Open log folder"), QMessageBox::ActionRole);
 	QPushButton *scripts = box.addButton(QStringLiteral("Open scripts folder"), QMessageBox::ActionRole);
 	QPushButton *templates = box.addButton(QStringLiteral("Open templates folder"), QMessageBox::ActionRole);
@@ -10821,13 +10930,14 @@ void VideoEditorWindow::showAbout()
 			QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
 	};
 	if (box.clickedButton() == logs)
-		open(QString::fromStdString(Logger::instance().logDir()));
+		open(logDir);
 	else if (box.clickedButton() == scripts)
 		open(scriptsDir_);
 	else if (box.clickedButton() == templates)
-		open(consoleTemplatesDir());
+		open(templatesDir);
 }
 
+#ifdef HARPIA_HAVE_YTDLP
 void VideoEditorWindow::openUrlDownload()
 {
 	if (!timelineView_)
@@ -10850,6 +10960,7 @@ void VideoEditorWindow::openUrlDownload()
 	urlDialog_->raise();
 	urlDialog_->activateWindow();
 }
+#endif
 
 void VideoEditorWindow::addSubtitleClips(const QVector<TlClip> &clips, const QString &summary)
 {
@@ -11364,14 +11475,15 @@ void VideoEditorWindow::syncPreviewTransformTarget(bool refreshPath)
 	const QSize canvasSize = timelineCanvasSize();
 	const qint64 ph = timelinePlayheadMs();
 	const TlTransform tf = c->positionedTransformAt(ph);
-	const QSize natural = clipNaturalSize(*c);
+	const bool frameAligned = c->type == TlClip::Type::Text && c->text.verticalAlign != TlTextAlignManual;
+	const QSize natural = frameAligned ? QSize() : clipNaturalSize(*c);
 	// The rotation goes across separately: clipRectOnCanvas returns the box
 	// BEFORE it is turned, and handing the canvas a bounding box instead would
 	// put the grips off the corners of anything tilted.
-	canvas_->setTransformBox(natural.isEmpty() ? QRectF()
-						   : TimelineCompositor::clipRectOnCanvas(
-							     tf, canvasSize, natural),
-				 tf.rotation);
+	const QRectF rect = frameAligned
+		? TimelineCompositor::textRectOnCanvas(c->text, tf, canvasSize)
+		: TimelineCompositor::clipRectOnCanvas(tf, canvasSize, natural);
+	canvas_->setTransformBox(rect, tf.rotation);
 
 	// A Mask component on this clip becomes draggable on the picture. The FIRST
 	// enabled one: with two masks there is no single shape to put grips on, and
@@ -11604,11 +11716,24 @@ void VideoEditorWindow::alignSelectedClip(int how)
 	case 12: tf.posX = 0.5; tf.posY = 0.5; tf.scale = 1.0; tf.rotation = 0.0; break;
 	default: return;
 	}
-	applySelectedClipTransform(tf);
+	const bool manualVertical = how != 1 && how != 3 && how != 4 && how != 10 && how != 11;
+	applySelectedClipTransform(tf, manualVertical);
 	commitSnapshot(); // a menu pick is a finished action, not a drag in progress
 }
 
-void VideoEditorWindow::applySelectedClipTransform(const TlTransform &tf)
+TlTransform VideoEditorWindow::previewClipTransform(const TlClip &clip, qint64 time) const
+{
+	TlTransform tf = clip.positionedTransformAt(time);
+	if (clip.type == TlClip::Type::Text && clip.text.verticalAlign != TlTextAlignManual) {
+		const QSize canvas = timelineCanvasSize();
+		const QRectF rect = TimelineCompositor::textRectOnCanvas(clip.text, tf, canvas);
+		if (!rect.isEmpty())
+			tf.posY = rect.center().y() / canvas.height();
+	}
+	return tf;
+}
+
+void VideoEditorWindow::applySelectedClipTransform(const TlTransform &tf, bool manualVertical)
 {
 	if (!timelineView_)
 		return;
@@ -11617,7 +11742,9 @@ void VideoEditorWindow::applySelectedClipTransform(const TlTransform &tf)
 		return;
 	// Keyframed clips (or auto-key) record the pose at `at` so the zoom
 	// animates; otherwise the clip's static pose moves.
-	const auto pose = [this](TlClip &c, qint64 at, TlTransform t) {
+	const auto pose = [this, manualVertical](TlClip &c, qint64 at, TlTransform t) {
+		if (manualVertical && c.type == TlClip::Type::Text)
+			c.text.verticalAlign = TlTextAlignManual;
 		if (c.isRandomClip() && c.clipShown >= 0 && c.clipShown < c.clipOptions.size()) {
 			const TlTransform shared = c.transformAt(at);
 			auto &option = c.clipOptions[c.clipShown];
@@ -11653,12 +11780,12 @@ void VideoEditorWindow::applySelectedClipTransform(const TlTransform &tf)
 		// takes the same CHANGE the clicked one did -- the same offset, the
 		// same factor, the same turn -- so the group keeps its layout rather
 		// than piling onto one spot.
-		const TlTransform was = sel->positionedTransformAt(timelinePlayheadMs());
+		const qint64 ph = timelinePlayheadMs();
+		const TlTransform was = manualVertical ? previewClipTransform(*sel, ph) : sel->positionedTransformAt(ph);
 		const double dx = tf.posX - was.posX, dy = tf.posY - was.posY;
 		const double k = tf.scale / std::max(0.0001, was.scale);
 		const double turn = tf.rotation - was.rotation;
 		const QPair<int, int> clicked(timelineView_->selectedTrack(), timelineView_->selectedClip());
-		const qint64 ph = timelinePlayheadMs();
 		timelineView_->editClipsAt(selection, [&](const QPair<int, int> &at, TlClip &o) {
 			if (at == clicked) {
 				o = c;
@@ -11667,7 +11794,7 @@ void VideoEditorWindow::applySelectedClipTransform(const TlTransform &tf)
 			// Its own pose where it is: at the playhead when that is over
 			// it, else at its nearest end.
 			const qint64 when = std::clamp<qint64>(ph, o.outStartMs, std::max(o.outStartMs, o.outEndMs() - 1));
-			TlTransform t = o.positionedTransformAt(when);
+			TlTransform t = manualVertical ? previewClipTransform(o, when) : o.positionedTransformAt(when);
 			t.posX += dx;
 			t.posY += dy;
 			t.scale = std::clamp(t.scale * k, 0.05, 20.0);
@@ -11704,7 +11831,9 @@ void VideoEditorWindow::onPreviewTransformDrag(double dxNorm, double dyNorm)
 	// the clip appears not to follow the mouse. Pause first, like scrubbing does.
 	if (playing_)
 		stopPlayback();
-	TlTransform tf = sel->positionedTransformAt(timelinePlayheadMs());
+	const bool vertical = dyNorm != 0.0;
+	TlTransform tf = vertical ? previewClipTransform(*sel, timelinePlayheadMs())
+				  : sel->positionedTransformAt(timelinePlayheadMs());
 	tf.posX += dxNorm;
 	tf.posY += dyNorm;
 	// Snap does for the picture what it already does for clip edges on the
@@ -11717,7 +11846,7 @@ void VideoEditorWindow::onPreviewTransformDrag(double dxNorm, double dyNorm)
 		tf = snapPoseToCentre(tf, kCentreSnapNorm, &snappedX, &snappedY);
 	if (canvas_)
 		canvas_->setCentreGuides(snappedX, snappedY);
-	applySelectedClipTransform(tf);
+	applySelectedClipTransform(tf, vertical);
 }
 
 void VideoEditorWindow::onPreviewTransformZoom(double factor, double cursorXNorm, double cursorYNorm)
@@ -11732,7 +11861,8 @@ void VideoEditorWindow::onPreviewTransformZoom(double factor, double cursorXNorm
 	const double k = newScale / std::max(0.0001, tf.scale); // actual applied factor
 	// Hold the point under the cursor fixed: c' = cursor - k * (cursor - c).
 	tf.posX = cursorXNorm - k * (cursorXNorm - tf.posX);
-	tf.posY = cursorYNorm - k * (cursorYNorm - tf.posY);
+	if (sel->type != TlClip::Type::Text || sel->text.verticalAlign == TlTextAlignManual)
+		tf.posY = cursorYNorm - k * (cursorYNorm - tf.posY);
 	tf.scale = newScale;
 	applySelectedClipTransform(tf);
 }
@@ -12414,7 +12544,7 @@ bool VideoEditorWindow::hasUnsavedEdits() const
 		const TimelineModel &model = timelineView_->model();
 		if (!model.isEmpty() || !model.tags.isEmpty() || !model.soundRules.isEmpty() ||
 		    !model.markers.isEmpty() || model.hasVideoEnd() ||
-		    (fullEdit() && !model.tracks.isEmpty()))
+		    (fullEdit() && !model.tracks.isEmpty()) || model.backgroundColor != savedProjectBackground_)
 			return true; // track layouts and timeline metadata are edits too
 	}
 	if (projCanvas_.isValid() || projFps_ >= 1.0)
@@ -13070,18 +13200,20 @@ void VideoEditorWindow::pasteLink(const QUrl &url, qint64 atMs)
 	connect(linkProgress_, &QProgressDialog::canceled, ctx, done);
 	connect(linkDownload_, &LinkDownload::notMedia, ctx, [this, done](const QUrl &page, const QString &) {
 		done();
-		// A page, not the file itself: a video page is what yt-dlp is for, and
-		// its dialog picks the quality and lands the video when it is done.
+		QString warning = QStringLiteral("That link is a web page, not a picture, sound or video file.");
+#ifdef HARPIA_HAVE_YTDLP
 		if (YtDlp::available()) {
 			openUrlDownload();
 			if (urlDialog_)
 				urlDialog_->setUrl(page.toString());
 			return;
 		}
-		warnAndLog(this, QStringLiteral("Paste"),
-			   QStringLiteral("That link is a web page, not a picture, sound or video file.\n\n"
-					  "To download videos from pages, install yt-dlp and point Harpia at it "
-					  "(Settings \u2192 Downloads)."));
+		warning += QStringLiteral("\n\nTo download videos from pages, install yt-dlp and point Harpia at it "
+					   "(Settings \u2192 Downloads).");
+#else
+		Q_UNUSED(page);
+#endif
+		warnAndLog(this, QStringLiteral("Paste"), warning);
 	});
 	linkProgress_->setLabelText(QStringLiteral("Downloading %1\u2026").arg(url.host()));
 	linkProgress_->setMaximum(0);
@@ -13750,10 +13882,6 @@ VideoEditorWindow::~VideoEditorWindow()
 	stopPlayback();
 	if (voRecorder_ && voRecorder_->isRecording())
 		voRecorder_->stop();
-	if (sceneThread_.joinable()) {
-		sceneCancel_.store(true);
-		sceneThread_.join();
-	}
 	// The mixing worker captures `this` for its completion callback, so it must
 	// be finished before the window goes away.
 	if (audioMixThread_.joinable()) {
@@ -14356,123 +14484,36 @@ void VideoEditorWindow::onImportAudioClicked()
 
 void VideoEditorWindow::onAutoCut()
 {
-	if (!valid_ || sceneThread_.joinable())
+	const EditorSource *source = activeSource();
+	if (!valid_ || !source || source->missing || source->durationMs <= 0)
 		return;
-
-	// Modal: pick the scene-change threshold before detecting.
-	QDialog dlg(this);
-	dlg.setWindowTitle(QStringLiteral("Auto-cut on scene changes"));
-	auto *v = new QVBoxLayout(&dlg);
-	v->addWidget(infoHint(QStringLiteral("Detect visual scene changes and add a cut at each one.\n"
-			       "Lower threshold = more cuts, higher = fewer."), &dlg), 0, Qt::AlignLeft);
-	auto *row = new QHBoxLayout;
-	row->addWidget(new QLabel(QStringLiteral("Threshold"), &dlg));
-	auto *sl = new QSlider(Qt::Horizontal, &dlg);
-	sl->setRange(0, 100);
-	sl->setValue(40); // 0.40 — FFmpeg's typical default
-	row->addWidget(sl, 1);
-	auto *val = new QLabel(QStringLiteral("0.40"), &dlg);
-	val->setMinimumWidth(40);
-	row->addWidget(val);
-	connect(sl, &QSlider::valueChanged, val,
-		[val](int x) { val->setText(QString::number(x / 100.0, 'f', 2)); });
-	v->addLayout(row);
-	auto *btns = new QHBoxLayout;
-	btns->addStretch(1);
-	auto *startBtn = new QPushButton(QStringLiteral("Start"), &dlg);
-	startBtn->setDefault(true);
-	auto *cancelBtn = new QPushButton(QStringLiteral("Cancel"), &dlg);
-	btns->addWidget(startBtn);
-	btns->addWidget(cancelBtn);
-	v->addLayout(btns);
-	connect(startBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
-	connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
-	if (dlg.exec() != QDialog::Accepted)
-		return;
-	const double threshold = sl->value() / 100.0;
-
+	const QString path = source->path;
+	const quint64 generation = projectLoadGeneration_;
+	TlClip clip;
+	clip.sourceId = source->id;
+	clip.srcEndMs = source->durationMs;
 	stopPlayback();
-	sceneCancel_.store(false);
-	sceneProgress_ = new QProgressDialog(QStringLiteral("Detecting scene changes…"),
-					     QStringLiteral("Cancel"), 0, 100, this);
-	sceneProgress_->setWindowModality(Qt::WindowModal);
-	sceneProgress_->setAutoClose(false);
-	sceneProgress_->setAutoReset(false);
-	sceneProgress_->setMinimumDuration(0);
-	connect(sceneProgress_, &QProgressDialog::canceled, this, [this]() { sceneCancel_.store(true); });
-	sceneProgress_->setValue(0);
-	sceneProgress_->show();
-
-	const QString path = inPath_;
-	sceneThread_ = std::thread([this, path, threshold]() {
-		QString err;
-		const QVector<qint64> cuts = SceneDetector::detect(
-			path, threshold, &sceneCancel_,
-			[this](int pct) {
-				QMetaObject::invokeMethod(
-					this, [this, pct]() {
-						if (sceneProgress_)
-							sceneProgress_->setValue(pct);
-					},
-					Qt::QueuedConnection);
-			},
-			&err);
-		QMetaObject::invokeMethod(
-			this, [this, cuts, err]() { onSceneDetected(cuts, err); }, Qt::QueuedConnection);
-	});
-}
-
-void VideoEditorWindow::onSceneDetected(const QVector<qint64> &cutMs, const QString &err)
-{
-	if (sceneThread_.joinable())
-		sceneThread_.join();
-	if (sceneProgress_) {
-		sceneProgress_->reset();
-		sceneProgress_->deleteLater();
-		sceneProgress_ = nullptr;
-	}
-	if (sceneCancel_.load())
+	SceneSplitDialog dialog(path, clip, 150, this);
+	if (dialog.exec() != QDialog::Accepted)
 		return;
-	if (!err.isEmpty()) {
-		warnAndLog(this, QStringLiteral("Auto-cut"), err);
+	source = activeSource();
+	if (generation != projectLoadGeneration_ || !source || source->id != clip.sourceId ||
+	    source->missing || source->path != path || source->durationMs != clip.srcEndMs) {
+		warnAndLog(this, QStringLiteral("Auto Split"),
+			   QStringLiteral("The active source changed. Open Auto Split again to analyze it."));
 		return;
 	}
-
-	// Build cut spans from the boundaries: 0, each scene change, end.
-	if (!seeker_)
-		return; // the source went while it was being scanned
-	const qint64 dur = seeker_->durationMs();
-	QVector<qint64> bounds;
-	bounds.push_back(0);
-	for (qint64 t : cutMs)
-		if (t > 0 && t < dur)
-			bounds.push_back(t);
-	bounds.push_back(dur);
-	std::sort(bounds.begin(), bounds.end());
-
-	QVector<CutSegment> segs;
-	for (int i = 0; i + 1 < bounds.size(); ++i) {
-		const qint64 a = bounds[i], b = bounds[i + 1];
-		if (b - a >= 150) { // skip sub-150ms slivers (the cut minimum)
-			CutSegment s;
-			s.srcStartMs = a;
-			s.srcEndMs = b;
-			s.speed = 1.0;
-			s.sourceId = activeSourceId_; // auto-cut works on the active source
-			segs.push_back(s);
-		}
-	}
-	if (segs.size() <= 1) {
-		QMessageBox::information(
-			this, QStringLiteral("Auto-cut"),
-			QStringLiteral("No scene changes were detected — try a lower threshold."));
-		return;
-	}
+	QVector<CutSegment> segments;
+	segments.reserve(dialog.parts().size());
+	for (const SceneSplitPart &part : dialog.parts())
+		segments.append({part.source.fromMs, part.source.toMs, 1.0, clip.sourceId});
+	commitSnapshot();
 	if (!multiCut())
-		setEditMode(EditMode::MultiCut); // show the output track
-	tracks_->addSegments(segs);
-	QMessageBox::information(this, QStringLiteral("Auto-cut"),
-				QStringLiteral("Added %1 cuts from scene changes.").arg(segs.size()));
+		setEditMode(EditMode::MultiCut);
+	tracks_->addSegments(segments);
+	commitSnapshot();
+	if (infoLabel_)
+		infoLabel_->setText(QStringLiteral("Added %1 scene parts.").arg(segments.size()));
 }
 
 void VideoEditorWindow::onNewProject()
@@ -14702,16 +14743,19 @@ QString VideoEditorWindow::saveProjectTo(const QString &path, bool quiet)
 	assets.retain();
 	projectCreated_ = created;
 
-	if (quiet) { // autosave sidecar — don't adopt it as the project file
+	if (quiet) {
 		// Save when closing also uses quiet mode, but writes the actual
 		// project rather than an autosave sidecar.
 		if (!projectPath_.isEmpty() &&
-		    QFileInfo(path).absoluteFilePath() == QFileInfo(projectPath_).absoluteFilePath())
+		    QFileInfo(path).absoluteFilePath() == QFileInfo(projectPath_).absoluteFilePath()) {
+			savedProjectBackground_ = s.timeline.backgroundColor;
 			rememberRecentProject(path);
+		}
 		lastAutosave_ = QDateTime::currentDateTime();
 		return QString();
 	}
 	projectPath_ = path;
+	savedProjectBackground_ = s.timeline.backgroundColor;
 	// Save As changes which assets directory this editor owns. Keep originals
 	// of the copied narration on that new project too; otherwise another Save
 	// would serialize an absolute reference back into the previous project.
@@ -14840,8 +14884,10 @@ void VideoEditorWindow::clearProjectMedia()
 		audioPreview_->clear();
 	if (soundPreview_)
 		soundPreview_->stop();
+#ifdef HARPIA_HAVE_XA1
 	if (remoteAudioBrowser_)
 		remoteAudioBrowser_->stopPreview();
+#endif
 	if (previewDecoder_)
 		previewDecoder_->clear();
 	if (proxyBuilder_)
@@ -15374,6 +15420,7 @@ void VideoEditorWindow::applyProjectJson(const QJsonObject &root, const QString 
 	restoreSnapshot(s);
 	// Remember where this project lives + its metadata (Project inspector).
 	projectPath_ = path;
+	savedProjectBackground_ = s.timeline.backgroundColor;
 	projectAuthor_ = root.value(QStringLiteral("author")).toString();
 	projectCreated_ =
 		QDateTime::fromString(root.value(QStringLiteral("created")).toString(), Qt::ISODate);
@@ -15683,6 +15730,7 @@ void VideoEditorWindow::restoreSnapshot(const EditorSnapshot &s)
 		// After the model: the selection is indices into it.
 		timelineView_->setSelectionState(s.selection);
 		syncPreviewTransformTarget();
+		syncProjectBackgroundControl();
 	}
 
 	// Refresh derived UI + speed controls for the current mode.
@@ -15915,7 +15963,9 @@ void VideoEditorWindow::startPlayback()
 {
 	if (!valid_)
 		return;
+#ifdef HARPIA_HAVE_XA1
 	remoteAudioBrowser_->stopPreview();
+#endif
 	// Playback owns the picture; discard a prior mode's queued hover/scrub.
 	previewTimer_->stop();
 	pendingMs_ = -1;
@@ -15977,6 +16027,40 @@ void VideoEditorWindow::startPlayback()
 		return;
 	playClock_.restart();
 	playTimer_->start();
+}
+
+void VideoEditorWindow::openAutoSplit(int track, int clip)
+{
+	if (!fullEdit() || !timelineView_->canAutoSplit(track, clip))
+		return;
+	const TlClip target = timelineView_->model().tracks[track].clips[clip];
+	const EditorSource *source = sourceById(target.sourceId);
+	if (!source || source->missing || source->path.isEmpty()) {
+		warnAndLog(this, QStringLiteral("Auto Split"), QStringLiteral("Could not find this clip's video file."));
+		return;
+	}
+	const QString path = source->path;
+	const quint64 generation = projectLoadGeneration_;
+	stopPlayback();
+	SceneSplitDialog dialog(path, target, TimelineView::kMinClipMs, this);
+	if (dialog.exec() != QDialog::Accepted)
+		return;
+	source = sourceById(target.sourceId);
+	const TimelineModel &model = timelineView_->model();
+	if (generation != projectLoadGeneration_ || !fullEdit() ||
+	    !timelineView_->canAutoSplit(track, clip) || !source || source->missing || source->path != path ||
+	    model.tracks[track].clips[clip].objectId != target.objectId || !(model.tracks[track].clips[clip] == target)) {
+		warnAndLog(this, QStringLiteral("Auto Split"),
+			   QStringLiteral("The clip changed during analysis. Open Auto Split again to review it."));
+		return;
+	}
+	commitSnapshot();
+	if (!timelineView_->applyAutoSplit(track, clip, dialog.parts())) {
+		warnAndLog(this, QStringLiteral("Auto Split"), QStringLiteral("Could not apply the proposed scene boundaries."));
+		return;
+	}
+	if (infoLabel_)
+		infoLabel_->setText(QStringLiteral("Split the clip into %1 parts.").arg(dialog.parts().size()));
 }
 
 void VideoEditorWindow::openSlip(int track, int clip)

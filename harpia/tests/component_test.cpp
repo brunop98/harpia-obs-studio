@@ -109,6 +109,59 @@ int main(int argc, char **argv)
 		ok(st.pure(), "the stack reports itself pure");
 	}
 
+	std::printf("\n-- key press zoom --\n");
+	{
+		ComponentInstance zoom = inst("harpia.keyPressZoom", "zoom-a");
+		zoom.props = {{QStringLiteral("delayMs"), 100}, {QStringLiteral("zoomInMs"), 100},
+			      {QStringLiteral("holdMs"), 100}, {QStringLiteral("zoomOutMs"), 100},
+			      {QStringLiteral("gapMs"), 200}, {QStringLiteral("maxPresses"), 2},
+			      {QStringLiteral("punchPercent"), 50}, {QStringLiteral("stepPercent"), 25}};
+		TlTransform seed;
+		seed.scale = 2.0;
+		const auto scaleAt = [&](qint64 time, qint64 duration = 1500) {
+			return ComponentStack({zoom}, reg).evaluatePose(at(time, duration), seed).xf.scale;
+		};
+		eq(scaleAt(99), 2.0, "delay holds the base scale");
+		eq(scaleAt(150), 2.5, "punch scales the clip halfway through the zoom-in");
+		eq(scaleAt(250), 3.0, "punch holds the full zoom");
+		eq(scaleAt(350), 2.5, "punch eases back to the base scale");
+		eq(scaleAt(500), 2.0, "the gap stays at the base scale");
+		eq(scaleAt(750), 3.0, "the second press starts after the gap");
+		eq(scaleAt(1250), 2.0, "the maximum stops extra punches");
+		eq(scaleAt(750, 899), 2.0, "a press that cannot finish is skipped");
+
+		zoom.props[QStringLiteral("style")] = 1;
+		eq(scaleAt(400), 2.5, "step zoom keeps the first step through the gap");
+		eq(scaleAt(650), 3.0, "the second step adds to the first");
+		eq(scaleAt(750), 2.5, "the last step zooms out after its hold");
+		eq(scaleAt(800), 2.0, "step zoom returns to the base scale once");
+
+		zoom.props[QStringLiteral("style")] = 0;
+		zoom.props[QStringLiteral("zoomInMs")] = 0;
+		zoom.props[QStringLiteral("zoomOutMs")] = 0;
+		eq(scaleAt(100), 3.0, "zero ramp time gives an instant zoom");
+		eq(scaleAt(200), 2.0, "zero return time gives an instant release");
+		zoom.props[QStringLiteral("countMode")] = 1;
+		zoom.props[QStringLiteral("maxPresses")] = 5;
+		bool stable = true, shortened = false, hadAll = false;
+		for (int i = 0; i < 20; ++i) {
+			zoom.instanceId = QString::number(i);
+			const ComponentStack original({zoom}, reg);
+			const ComponentInstance loaded = componentFromJson(componentToJson(zoom, reg), reg);
+			const ComponentStack reopened({loaded}, reg);
+			int presses = 0;
+			for (qint64 t = 1350; t >= 150; t -= 300) {
+				const double s = original.evaluatePose(at(t), seed).xf.scale;
+				stable = stable && s == reopened.evaluatePose(at(t), seed).xf.scale;
+				presses += s > seed.scale;
+			}
+			stable = stable && presses >= 1 && presses <= 5;
+			shortened = shortened || presses < 5;
+			hadAll = hadAll || presses == 5;
+		}
+		ok(stable && shortened && hadAll, "random counts vary by instance and survive serialization");
+	}
+
 	std::printf("\n-- and the test can tell when a component cheats --\n");
 	{
 		// Registered by hand: this is what a Unity-style `rotation += speed*dt`

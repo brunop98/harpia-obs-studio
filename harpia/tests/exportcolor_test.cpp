@@ -189,8 +189,11 @@ int main(int argc, char **argv)
 		a.sourceId = 1;
 		a.srcStartMs = 0;
 		a.srcEndMs = 1000;
+		a.scale = 0.75;
 		t.clips.append(a);
 		o.timeline.tracks.append(t);
+		o.timeline.backgroundColor = QColor(35, 68, 105);
+		o.timeline.videoEndMs = 1500;
 		o.timelineSources = {{1, hd.toStdString()}};
 		o.canvasW = 1280;
 		o.canvasH = 720;
@@ -202,6 +205,11 @@ int main(int argc, char **argv)
 			const uchar *a0 = src.at(src.w / 2, src.h / 2), *b0 = got.at(got.w / 2, got.h / 2);
 			std::printf("     source %d,%d,%d  export %d,%d,%d\n", a0[0], a0[1], a0[2], b0[0], b0[1], b0[2]);
 			ok(maxDiff(a0, b0) <= 4, "same colour after export (within 4/255)");
+			const uchar background[] = {35, 68, 105};
+			ok(maxDiff(got.at(2, 2), background) <= 4, "uncovered areas export with the project background");
+			const Rgb gap = frameOf(f, 1.2);
+			ok(gap.w && maxDiff(gap.at(gap.w / 2, gap.h / 2), background) <= 4,
+			   "timeline gaps export with the project background");
 		} else {
 			ok(false, "frames readable");
 		}

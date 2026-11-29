@@ -16,6 +16,7 @@
 //     (splitAtPlayhead appends the right half to the END of the track);
 //   - claiming a split across a speed change or a source change, where the two
 //     halves would NOT rejoin seamlessly.
+#include "editor/timeline/SceneSplit.hpp"
 #include "editor/timeline/TimelineModel.hpp"
 #include "editor/timeline/TimelineView.hpp"
 
@@ -113,6 +114,50 @@ int main(int argc, char **argv)
 		ok(seams.size() == 2, "both cuts in a twice-split clip are found");
 		ok(seams.size() == 2 && seams[0] == 2000 && seams[1] == 4000,
 		   "and reported in time order, not storage order");
+	}
+
+	std::printf("\n-- reviewed auto split of a trimmed and retimed clip --\n");
+	{
+		TlClip original = media(1, 351, 4351, 1800);
+		original.speed = 2.0;
+		TlKeyframe key;
+		key.tMs = 1000;
+		original.keys = {key};
+		const TlClip next = media(2, 0, 1000, original.outEndMs());
+		TimelineModel model;
+		TlTrack lane;
+		lane.clips = {original, next};
+		model.tracks = {lane};
+		TimelineView view;
+		view.setModel(model);
+		int commits = 0;
+		QObject::connect(&view, &TimelineView::editCommitted, &view, [&]() { ++commits; });
+
+		const auto parts = planSceneSplit(original, {3000, 4275, 400, 1600, 1600}, TimelineView::kMinClipMs);
+		ok(parts.size() == 3 && parts.first().source == TlSpan{351, 1600} &&
+			   parts.last().source == TlSpan{3000, 4351},
+		   "duplicate cuts and short edges leave the full kept source range in the preview");
+		auto incomplete = parts;
+		if (!incomplete.isEmpty())
+			incomplete.removeLast();
+		ok(!view.applyAutoSplit(0, 0, incomplete) && view.model() == model && commits == 0,
+		   "an incomplete plan cannot apply a partial edit");
+		ok(view.applyAutoSplit(0, 0, parts) && commits == 1, "the reviewed split commits as one edit");
+		const auto &clips = view.model().tracks[0].clips;
+		bool matches = clips.size() == parts.size() + 1;
+		for (qsizetype i = 0; matches && i < parts.size(); ++i) {
+			const TlClip &clip = clips[i];
+			matches = parts[i].source == TlSpan{clip.srcStartMs, clip.srcEndMs} &&
+				  parts[i].timeline == TlSpan{clip.outStartMs, clip.outEndMs()};
+		}
+		ok(matches && clips.last() == next, "applied parts match the exact preview and leave the neighbor in place");
+		ok(matches && !clips[1].keys.isEmpty() && clips[1].keys[0].tMs == 375,
+		   "the middle part's keyframe uses its new clip start");
+
+		model.tracks[0].locked = true;
+		view.setModel(model);
+		ok(!view.applyAutoSplit(0, 0, parts) && view.model() == model && commits == 1,
+		   "the split cannot change a locked track");
 	}
 
 	std::printf("\n-- stills and captions, which have no source clock --\n");

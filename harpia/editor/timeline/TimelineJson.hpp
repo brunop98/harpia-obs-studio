@@ -695,6 +695,10 @@ inline TlTag tagFromJson(const QJsonObject &o)
 inline void timelineToProject(const TimelineModel &m, QJsonObject &root)
 {
 	// Callers may reuse a root while editing: removed metadata must stay removed.
+	if (m.backgroundColor == Qt::black)
+		root.remove(QStringLiteral("backgroundColor"));
+	else
+		root[QStringLiteral("backgroundColor")] = m.backgroundColor.name();
 	root.remove(QStringLiteral("markers"));
 	root.remove(QStringLiteral("markerLabels"));
 	root.remove(QStringLiteral("videoEndMs"));
@@ -750,6 +754,9 @@ inline void timelineToProject(const TimelineModel &m, QJsonObject &root)
 inline TimelineModel timelineFromProject(const QJsonObject &root)
 {
 	TimelineModel m;
+	const QColor background(root.value(QStringLiteral("backgroundColor")).toString());
+	if (background.isValid() && background.alpha() == 255)
+		m.backgroundColor = background;
 	const auto markerTime = [](const QJsonValue &value, qint64 *time) {
 		if (!value.isDouble())
 			return false;

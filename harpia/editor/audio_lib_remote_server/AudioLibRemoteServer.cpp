@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <utility>
 
 namespace harpia {
 namespace {
@@ -47,6 +48,12 @@ constexpr auto kConnectionKey = "xa1/connection";
 constexpr auto kTlsError = "xa1TlsError";
 constexpr auto kTlsIssues = "xa1TlsIssues";
 constexpr auto kRequestDetails = "xa1RequestDetails";
+const QUrl kUsbAddress(QStringLiteral("http://127.0.0.1:8766"));
+
+bool isUsbOrigin(const QUrl &url)
+{
+	return url.scheme() == kUsbAddress.scheme() && url.host() == kUsbAddress.host() && url.port() == kUsbAddress.port();
+}
 
 QSettings connectionSettings()
 {
@@ -214,6 +221,8 @@ QString requestError(const QNetworkReply &reply, int expectedStatus = 200)
 		return QStringLiteral("Enter the XA1 password in Connection…");
 	if (status == 404)
 		return QStringLiteral("The XA1 could not find this item. Check the address or refresh the catalog.");
+	if (status == 503 && reply.rawHeader("X-XA1-Offline") == QByteArrayLiteral("1"))
+		return QStringLiteral("Waiting for the XA1 over USB…");
 	if (status == 503)
 		return QStringLiteral("The XA1 catalog is getting ready. Try Refresh in a moment.");
 	if (reply.error() == QNetworkReply::SslHandshakeFailedError)
@@ -313,13 +322,18 @@ QUrl AudioLibRemoteServer::serverAddress(QString address)
 	if (!address.contains(QLatin1String("://")))
 		address.prepend(QStringLiteral("https://"));
 	QUrl url(address, QUrl::StrictMode);
-	if (!url.isValid() || url.scheme() != QLatin1String("https") || url.host().isEmpty() ||
+	if (!url.isValid() || (url.scheme() != QLatin1String("https") && !isUsbOrigin(url)) || url.host().isEmpty() ||
 	    !url.userInfo().isEmpty() || url.hasQuery() || url.hasFragment() ||
 	    (!url.path().isEmpty() && url.path() != QLatin1String("/")) || url.port() == 0)
 		return {};
 	url.setPort(url.port(8443));
 	url.setPath(QString());
 	return url;
+}
+
+QUrl AudioLibRemoteServer::activeAddress() const
+{
+	return usingUsb_ ? kUsbAddress : address_;
 }
 
 bool AudioLibRemoteServer::setConnection(const QUrl &address, const QList<QSslCertificate> &certificates,
@@ -369,6 +383,8 @@ bool AudioLibRemoteServer::storeConnection(const QUrl &address, const QList<QSsl
 	certificateName_ = certificateName;
 	password_ = password;
 	autoDiscover_ = autoDiscover;
+	if (!autoDiscover_)
+		usingUsb_ = false;
 	deviceKey_ = deviceKey;
 	network_.clearAccessCache();
 	emit connectionChanged();
@@ -379,7 +395,31 @@ void AudioLibRemoteServer::discover()
 {
 	if (!autoDiscover_ || discoveryReply_)
 		return;
+	QUrl probe = kUsbAddress;
+	probe.setPath(QStringLiteral("/-/connection"));
+	QNetworkRequest request(probe);
+	request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+	request.setTransferTimeout(3500);
+	auto *reply = discoveryNetwork_.head(request);
+	discoveryReply_ = reply;
+	connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+		if (discoveryReply_ != reply)
+			return;
+		discoveryReply_.clear();
+		const bool available = reply->error() == QNetworkReply::NoError &&
+			reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 204 &&
+			reply->rawHeader("X-XA1-Transport") == QByteArrayLiteral("usb");
+		if (std::exchange(usingUsb_, available) != available)
+			emit connectionChanged();
+		if (available)
+			finishDiscovery(true, QStringLiteral("Connected to XA1 over USB."));
+		else
+			discoverWifi();
+	});
+}
 
+void AudioLibRemoteServer::discoverWifi()
+{
 	QNetworkRequest request(QUrl(QStringLiteral("http://127.0.0.1:3000/api/xa1")));
 	request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
 	request.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
@@ -400,7 +440,7 @@ void AudioLibRemoteServer::discover()
 		discoveryReply_.clear();
 		if (reply->error() != QNetworkReply::NoError ||
 		    reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 200) {
-			finishDiscovery(false, QStringLiteral("Start ADB Master to find the XA1 on Wi-Fi."));
+			finishDiscovery(false, QStringLiteral("Connect the XA1 by USB or start ADB Master for Wi-Fi discovery."));
 			return;
 		}
 		const auto data = QJsonDocument::fromJson(reply->readAll()).object().value(QStringLiteral("data"));
@@ -415,8 +455,7 @@ void AudioLibRemoteServer::discover()
 			wanted = address_.host();
 		const auto candidates = discoveryEndpoints(data.toArray(), wanted);
 		if (candidates.isEmpty()) {
-			finishDiscovery(false, wanted.isEmpty() ? QStringLiteral("Looking for the XA1 on Wi-Fi…")
-							       : QStringLiteral("Looking for your XA1 on Wi-Fi…"));
+			finishDiscovery(false, QStringLiteral("Looking for the XA1 over USB or Wi-Fi…"));
 			return;
 		}
 		const auto previous = std::find_if(candidates.cbegin(), candidates.cend(), [this](const auto &endpoint) {
@@ -484,8 +523,9 @@ void AudioLibRemoteServer::finishDiscovery(bool connected, const QString &status
 
 bool AudioLibRemoteServer::isSameServer(const QUrl &url) const
 {
-	return !address_.isEmpty() && url.isValid() && url.scheme() == QLatin1String("https") &&
-	       url.host() == address_.host() && url.port(443) == address_.port() &&
+	const QUrl server = activeAddress();
+	return !server.isEmpty() && url.isValid() && url.scheme() == server.scheme() &&
+	       url.host() == server.host() && url.port(443) == server.port() &&
 	       url.userInfo().isEmpty() && !url.hasFragment();
 }
 
@@ -497,8 +537,9 @@ QNetworkReply *AudioLibRemoteServer::get(const QUrl &url, const QString &operati
 QNetworkReply *AudioLibRemoteServer::get(QNetworkAccessManager &network, const QUrl &url, const QString &operation,
 					const Credentials &credentials, const QByteArray &range)
 {
-	const QByteArray configuredKey = selectedDeviceKey(credentials.certificates);
-	const QByteArray pin = credentials.deviceKey.isEmpty() ? configuredKey : credentials.deviceKey;
+	const bool usb = isUsbOrigin(url);
+	const QByteArray configuredKey = usb ? QByteArray{} : selectedDeviceKey(credentials.certificates);
+	const QByteArray pin = usb ? QByteArray{} : (credentials.deviceKey.isEmpty() ? configuredKey : credentials.deviceKey);
 	QNetworkRequest request(url);
 	request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
 	request.setTransferTimeout(15000);
@@ -507,14 +548,14 @@ QNetworkReply *AudioLibRemoteServer::get(QNetworkAccessManager &network, const Q
 		request.setRawHeader("Range", range);
 	if (!credentials.password.isEmpty())
 		request.setRawHeader("Authorization", "Basic " + (QByteArray("xa1:") + credentials.password.toUtf8()).toBase64());
-	if (configuredKey.isEmpty() && !credentials.certificates.isEmpty()) {
+	if (!usb && configuredKey.isEmpty() && !credentials.certificates.isEmpty()) {
 		QSslConfiguration ssl = request.sslConfiguration();
 		ssl.addCaCertificates(credentials.certificates);
 		request.setSslConfiguration(ssl);
 	}
 	bool verifyIp = false;
 #ifdef Q_OS_WIN
-	verifyIp = configuredKey.isEmpty() && !credentials.certificates.isEmpty() &&
+	verifyIp = !usb && configuredKey.isEmpty() && !credentials.certificates.isEmpty() &&
 		   QSslSocket::activeBackend() == QLatin1String("schannel") && !QHostAddress(url.host()).isNull();
 #endif
 	QNetworkAccessManager *manager = &network;
@@ -609,33 +650,39 @@ QNetworkReply *AudioLibRemoteServer::get(QNetworkAccessManager &network, const Q
 
 QNetworkReply *AudioLibRemoteServer::search(const SearchOptions &options, int offset)
 {
-	QUrl url = address_;
-	url.setPath(QStringLiteral("/api/v1/files/search"));
+	const bool favorites = options.orderBy == QLatin1String("favorites");
+	QUrl url = activeAddress();
+	url.setPath(favorites ? QStringLiteral("/api/v1/audio/library") : QStringLiteral("/api/v1/files/search"));
 	QStringList parameters;
 	const auto add = [&parameters](const QString &key, const QString &value) {
 		// Encode literal '+' as well as spaces for the Go query parser.
 		if (!value.isEmpty())
 			parameters << key + QLatin1Char('=') + QString::fromLatin1(QUrl::toPercentEncoding(value));
 	};
-	add(QStringLiteral("q"), options.query);
-	add(QStringLiteral("name"), options.name);
-	add(QStringLiteral("path"), options.path);
-	add(QStringLiteral("ext"), options.extension);
+	if (favorites) {
+		add(QStringLiteral("sort"), QStringLiteral("favorites"));
+		add(QStringLiteral("name"), (options.query + QLatin1Char(' ') + options.name).trimmed());
+	} else {
+		add(QStringLiteral("q"), options.query);
+		add(QStringLiteral("name"), options.name);
+		add(QStringLiteral("path"), options.path);
+		add(QStringLiteral("ext"), options.extension);
+		if (options.playableOnly)
+			add(QStringLiteral("playable"), QStringLiteral("1"));
+		add(QStringLiteral("orderBy"), options.orderBy);
+		add(QStringLiteral("order"), options.descending ? QStringLiteral("desc") : QStringLiteral("asc"));
+	}
 	if (options.minDuration)
 		add(QStringLiteral("minDuration"), QString::number(*options.minDuration, 'g', QLocale::FloatingPointShortest));
 	if (options.maxDuration)
 		add(QStringLiteral("maxDuration"), QString::number(*options.maxDuration, 'g', QLocale::FloatingPointShortest));
-	if (options.playableOnly)
-		add(QStringLiteral("playable"), QStringLiteral("1"));
-	add(QStringLiteral("orderBy"), options.orderBy);
-	add(QStringLiteral("order"), options.descending ? QStringLiteral("desc") : QStringLiteral("asc"));
 	add(QStringLiteral("limit"), QString::number(PageSize));
 	add(QStringLiteral("offset"), QString::number(offset));
 	url.setQuery(parameters.join(QLatin1Char('&')), QUrl::StrictMode);
 	return get(url, QStringLiteral("Catalog search"));
 }
 
-AudioLibRemoteServer::Page AudioLibRemoteServer::readPage(QNetworkReply &reply, Failure &failure) const
+AudioLibRemoteServer::Page AudioLibRemoteServer::readPage(QNetworkReply &reply, int offset, Failure &failure) const
 {
 	failure = {};
 	const QString error = requestError(reply);
@@ -645,16 +692,20 @@ AudioLibRemoteServer::Page AudioLibRemoteServer::readPage(QNetworkReply &reply, 
 	}
 	const QJsonObject body = QJsonDocument::fromJson(reply.readAll()).object();
 	const QJsonValue items = body.value(QStringLiteral("items"));
+	const QJsonArray rows = items.toArray();
+	const bool favorites = reply.url().path() == QLatin1String("/api/v1/audio/library");
+	const QJsonValue nextOffset = body.value(QStringLiteral("nextOffset"));
 	const int total = body.value(QStringLiteral("total")).toInt(-1);
-	if (!items.isArray() || total < 0) {
+	if (!items.isArray() || rows.size() > PageSize ||
+	    (favorites ? !nextOffset.isNull() && (rows.size() != PageSize || nextOffset.toInt(-1) != offset + PageSize) : total < 0)) {
 		failure = describeFailure(reply, QStringLiteral("The XA1 returned an invalid catalog response."));
 		return {};
 	}
 	Page page;
-	page.total = total;
+	page.total = favorites ? (nextOffset.isNull() ? offset + int(rows.size()) : -1) : total;
 	// The server's web-player filter omits audio formats that Harpia can decode.
 	// Keep the server's pagination and filter for the editor's formats here.
-	for (const QJsonValue &item : items.toArray()) {
+	for (const QJsonValue &item : rows) {
 		const QJsonObject row = item.toObject();
 		AudioLibRemoteServerSound sound;
 		sound.name = row.value(QStringLiteral("name")).toString();

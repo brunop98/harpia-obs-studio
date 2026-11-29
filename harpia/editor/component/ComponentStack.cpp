@@ -1,6 +1,7 @@
 #include "ComponentStack.hpp"
 
 #include "ComponentEnvelope.hpp"
+#include "KeyPressZoom.hpp"
 #include "../shader/GpuFx.hpp"
 
 #include <QImage>
@@ -113,6 +114,7 @@ bool ComponentStack::run(Stage stage, const EvalContext &base, ClipState &io, QS
 			if (onGpu) {
 				EvalContext ctx = base;
 				ctx.p = resolveProps(*e.type, *e.inst, base.tMs);
+				ctx.instanceId = e.inst->instanceId;
 				const bool full = envelopeIsFull(wg);
 				if (!full)
 					gpu->saveInput();
@@ -132,14 +134,17 @@ bool ComponentStack::run(Stage stage, const EvalContext &base, ClipState &io, QS
 		// In / Out ramp. Zero on both (the default, and every project written
 		// before this) yields exactly 1 and takes none of the paths below --
 		// so the old behaviour is not merely preserved, it is the same code.
-		const double w = componentWeight(base.tMs, base.durMs, e.inst->inMs, e.inst->outMs);
+		EvalContext ctx = base;
+		if (stage == Stage::Transform)
+			restoreKeyPressZoomTiming(*e.inst, ctx);
+		const double w = componentWeight(ctx.tMs, ctx.durMs, e.inst->inMs, e.inst->outMs);
 		if (envelopeIsEmpty(w))
 			continue; // none of this component is present yet: skip it whole
 
 		// Properties are resolved per component per frame, not shared: two
 		// instances of the same type on one clip must see their own settings.
-		EvalContext ctx = base;
 		ctx.p = resolveProps(*e.type, *e.inst, base.tMs);
+		ctx.instanceId = e.inst->instanceId;
 
 		if (envelopeIsFull(w)) {
 			e.impl->evaluate(ctx, io); // the hold: no ramp work at all

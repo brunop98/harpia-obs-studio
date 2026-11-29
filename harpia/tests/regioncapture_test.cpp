@@ -215,6 +215,10 @@ int main(int argc, char **argv)
 		capture.setExtraRegion(1, region);
 		capture.showMonitor(1);
 		check(correctPixels(scene, region, 1), "the second monitor's cropped area fills the region canvas");
+		capture.showMonitor(capture.monitorIndex());
+		check(correctPixels(scene, region, 0), "switching back restores the main monitor's cropped area");
+		capture.showMonitor(1);
+		check(correctPixels(scene, region, 1), "switching again reuses the second monitor's cropped area");
 		region = {true, 500, 200, 800, 500};
 		capture.setExtraRegion(1, region);
 		check(backend.resetVideo(800, 500, 30) == OBS_VIDEO_SUCCESS, "a reused multi-area scene survives another canvas size");

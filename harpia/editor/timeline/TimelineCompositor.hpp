@@ -109,6 +109,8 @@ public:
 
 	// Natural (unscaled) size a text clip occupies on a given canvas.
 	static QSize textNaturalSize(const TlText &t, QSize canvas);
+	// The unrotated text selection box, centred on the resolved transform pivot.
+	static QRectF textRectOnCanvas(const TlText &t, const TlTransform &tf, QSize canvas);
 
 	// Draw one clip onto an open painter over `canvas`. Exposed so the preview can
 	// re-render a single clip (e.g. selection outlines) with the same math.

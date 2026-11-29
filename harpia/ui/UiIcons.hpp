@@ -45,6 +45,13 @@ enum class Glyph {
 	Keyboard,
 	Warning,
 	Sparkle,      // an effect clip
+	AlignLeft,
+	AlignCentre,
+	AlignRight,
+	AlignTop,
+	AlignMiddle,
+	AlignBottom,
+	AlignManual,
 };
 
 // An icon of `px` logical pixels square in `colour`. The result is cached, so

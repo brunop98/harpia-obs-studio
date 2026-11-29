@@ -3,7 +3,7 @@
 // Usage: autosplitrecording_test <renderer> <ffmpeg-module> <ffmpeg-data>
 //        <x264-module> <x264-data> [--time]
 // --time also records a real one-minute part and verifies paused time is not
-// counted. Without it, the test exercises size splitting and ordinary takes.
+// counted. The standard run exercises size splitting and all recording formats.
 #include "core/RecordingController.hpp"
 #include "core/ModeCapabilities.hpp"
 
@@ -54,6 +54,7 @@ struct MediaStats {
 	int videoFrames = 0;
 	int audioPackets = 0;
 	double duration = 0;
+	AVCodecID videoCodec = AV_CODEC_ID_NONE;
 	bool firstVideoKeyframe = false;
 	bool monotonic = true;
 	bool decodes = true;
@@ -74,7 +75,8 @@ static MediaStats inspect(const std::string &path)
 	const int audio = av_find_best_stream(format, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
 	AVCodecContext *decoder = nullptr;
 	if (video >= 0) {
-		const auto *codec = avcodec_find_decoder(format->streams[video]->codecpar->codec_id);
+		stats.videoCodec = format->streams[video]->codecpar->codec_id;
+		const auto *codec = avcodec_find_decoder(stats.videoCodec);
 		decoder = avcodec_alloc_context3(codec);
 		if (!decoder || avcodec_parameters_to_context(decoder, format->streams[video]->codecpar) < 0 ||
 		    avcodec_open2(decoder, codec, nullptr) < 0)
@@ -366,6 +368,72 @@ int main(int argc, char **argv)
 			const MediaStats firstPart = inspect(parts.front());
 			check(parts.size() == 2 && firstPart.duration >= 59.8 && firstPart.duration <= 62.5,
 			      "one-minute parts count recorded media time rather than paused wall time");
+		}
+
+		preset.captureMode = int(RecordMode::Monitor);
+		preset.format = RecordingFormat::MKV;
+		const auto forcedPath = directory.filePath(QStringLiteral("forced stop.mkv")).toStdString();
+		const int beforeForce = stops.load();
+		const bool forceTakeStarted = recorder.start(preset, forcedPath, disabled);
+		check(forceTakeStarted, "the take for the forced-stop check starts");
+		if (forceTakeStarted) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(400));
+			check(recorder.pause(true), "the take pauses before a forced stop");
+			recorder.forceStop();
+			check(waitFor([&] { return !recorder.isRecording() && stops.load() > beforeForce; }, 10000) &&
+				      stops.load() == beforeForce + 1 && !recorder.isPaused(),
+			      "forcing a paused take to stop ends it once and clears the pause");
+		}
+
+		const auto badContainer = directory.filePath(QStringLiteral("invalid-container.harpia-test")).toStdString();
+		const int beforeMuxError = stops.load();
+		const bool muxErrorTakeStarted = recorder.start(preset, badContainer, disabled);
+		check(muxErrorTakeStarted, "the mux helper starts before testing the unsupported file extension");
+		if (muxErrorTakeStarted) {
+			check(waitFor([&] { return !recorder.isRecording() && stops.load() > beforeMuxError; }, 10000) &&
+				      stops.load() == beforeMuxError + 1 && recorder.lastStopCode() == OBS_OUTPUT_UNSUPPORTED,
+			      "a muxer error stops the take once and reports the failure");
+		}
+
+		preset.format = RecordingFormat::MP4;
+		const auto missingPath = directory.filePath(QStringLiteral("missing/ordinary.mp4")).toStdString();
+		check(!recorder.start(preset, missingPath, disabled) && !recorder.lastStopError().empty(),
+		      "an unwritable recording path reports its error");
+
+		for (const auto format : {RecordingFormat::MP4, RecordingFormat::MOV, RecordingFormat::AVI}) {
+			preset.format = format;
+			const auto extension = QString::fromLatin1(preset.extension().c_str());
+			const auto path = directory.filePath(QStringLiteral("local %FPS.%1").arg(extension)).toStdString();
+			std::printf("  Recording %s\n", formatToString(format));
+			const int before = stops.load();
+			const bool started = recorder.start(preset, path, disabled);
+			check(started, "the local recording starts");
+			if (!started)
+				continue;
+			std::this_thread::sleep_for(std::chrono::milliseconds(700));
+			recorder.stop();
+			check(waitFor([&] { return stops.load() > before; }, 10000), "the local recording closes");
+			const MediaStats stats = inspect(path);
+			check(stats.decodes && stats.videoFrames > 0 && stats.audioPackets > 0,
+			      "the local recording decodes with audio and video");
+		}
+
+		preset.format = RecordingFormat::GIF;
+		const auto missingGif = directory.filePath(QStringLiteral("missing/animation.gif")).toStdString();
+		check(!recorder.start(preset, missingGif, disabled) && !recorder.lastStopError().empty(),
+		      "an unwritable GIF path reports its error before recording");
+		const auto gif = directory.filePath(QStringLiteral("animated caf\u00e9 %FPS.gif")).toStdString();
+		const int beforeGif = stops.load();
+		const bool gifStarted = recorder.start(preset, gif, disabled);
+		check(gifStarted && recorder.isRecording(), "GIF recording is active when start returns");
+		if (gifStarted) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(700));
+			recorder.stop();
+			check(waitFor([&] { return stops.load() > beforeGif; }, 10000), "the GIF recording closes");
+			const MediaStats stats = inspect(gif);
+			check(stats.decodes && stats.videoCodec == AV_CODEC_ID_GIF && stats.videoFrames > 1 &&
+				      stats.audioPackets == 0,
+			      "the saved GIF decodes as an animation without audio");
 		}
 	}
 	obs_shutdown();

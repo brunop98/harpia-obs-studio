@@ -1,11 +1,19 @@
 #include "platform/CameraAccess.hpp"
 
+#include "platform/mac/MacCapture.hpp"
+
 namespace harpia {
 
-// macOS camera authorization could be queried via AVCaptureDevice; not wired
-// here yet, so report Unknown.
 CameraAccess cameraAccessStatus()
 {
+	switch (mac_capture::mediaPermissionStatus(mac_capture::MediaPermission::Camera)) {
+	case mac_capture::PermissionStatus::Granted:
+		return CameraAccess::Allowed;
+	case mac_capture::PermissionStatus::Denied:
+		return CameraAccess::DeniedByPrivacy;
+	case mac_capture::PermissionStatus::Undetermined:
+		break;
+	}
 	return CameraAccess::Unknown;
 }
 

@@ -8,9 +8,7 @@
 // from it, so shrinking the app is a single number and the hierarchy (caption <
 // body < heading < timecode) survives the change instead of collapsing.
 //
-// Tooltips get their own, smaller size. They are the most verbose text here and
-// the least deliberately read — a tooltip is glanced at, and at body size a
-// three-line one covers what you were pointing at.
+// Tooltips have their own scale.
 
 #include <QtGlobal>
 

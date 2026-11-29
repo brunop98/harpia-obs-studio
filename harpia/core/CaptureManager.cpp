@@ -2,6 +2,11 @@
 
 #include "ObsChannel.hpp"
 
+#if defined(__APPLE__)
+#include "platform/mac/MacCapture.hpp"
+#include <QScreen>
+#endif
+
 #include <obs.h>
 
 #include <atomic>
@@ -40,6 +45,7 @@ const char *CaptureManager::platformWindowCaptureId()
 
 // Candidate settings keys used by the various platform capture sources to pick
 // a display. We probe these in order and use whichever the source exposes.
+#if !defined(__APPLE__)
 static const char *findMonitorKey(obs_properties_t *props)
 {
 	for (const char *k : {"monitor_id", "monitor", "screen", "display"}) {
@@ -48,9 +54,16 @@ static const char *findMonitorKey(obs_properties_t *props)
 	}
 	return nullptr;
 }
+#endif
 
 std::vector<MonitorOption> CaptureManager::enumerateMonitors()
 {
+#if defined(__APPLE__)
+	std::vector<MonitorOption> monitors;
+	for (const auto &display : mac_capture::displays())
+		monitors.push_back({display.screen->name().toStdString(), "display_uuid", true, display.uuid});
+	return monitors;
+#else
 	// Building source properties is expensive, and this runs on every capture
 	// (re)creation and readiness probe. Displays change rarely — cache the
 	// list for a few seconds (GUI-thread only, like every caller).
@@ -93,6 +106,7 @@ std::vector<MonitorOption> CaptureManager::enumerateMonitors()
 		cacheAt = now;
 	}
 	return out;
+#endif
 }
 
 std::vector<WindowOption> CaptureManager::enumerateWindows()
@@ -129,6 +143,31 @@ bool CaptureManager::sourceSize(uint32_t &w, uint32_t &h) const
 	h = obs_source_get_height(source_);
 	return w > 0 && h > 0;
 }
+
+#if defined(__APPLE__)
+DisplayCaptureStatus CaptureManager::displayCaptureStatus() const
+{
+	obs_source_t *source = source_;
+	for (const auto &extra : extras_) {
+		if (extra.monitor == shownMonitor_) {
+			source = extra.source;
+			break;
+		}
+	}
+	if (!source || obs_obj_invalid(source))
+		return DisplayCaptureStatus::Failed;
+
+	calldata_t status;
+	calldata_init(&status);
+	const bool received = proc_handler_call(obs_source_get_proc_handler(source), "capture_status", &status);
+	const bool failed = !received || calldata_bool(&status, "failed");
+	const bool ready = calldata_bool(&status, "ready");
+	calldata_free(&status);
+	if (failed)
+		return DisplayCaptureStatus::Failed;
+	return ready ? DisplayCaptureStatus::Ready : DisplayCaptureStatus::Waiting;
+}
+#endif
 
 namespace {
 const char *yesNo(bool value)
@@ -262,6 +301,24 @@ bool CaptureManager::startWindowCapture(const std::string &windowValue, bool cap
 
 bool CaptureManager::startCapture(int monitorIndex, bool captureCursor)
 {
+#if defined(__APPLE__)
+	if (!mac_capture::screenAccessGranted()) {
+		stopCapture();
+		return false;
+	}
+	if (source_ && monitorIndex == monitorIndex_ && captureCursor == captureCursor_ &&
+	    displayCaptureStatus() != DisplayCaptureStatus::Failed) {
+		const auto monitors = enumerateMonitors();
+		if (monitorIndex >= 0 && size_t(monitorIndex) < monitors.size()) {
+			obs_data_t *settings = obs_source_get_settings(source_);
+			const bool sameDisplay = monitors[monitorIndex].strValue ==
+						 obs_data_get_string(settings, "display_uuid");
+			obs_data_release(settings);
+			if (sameDisplay)
+				return true;
+		}
+	}
+#else
 	// Same display, same cursor flag, source already live: keep it. Tearing a
 	// working duplicator/WGC capture down to rebuild an identical one costs
 	// hundreds of milliseconds and risks black first frames -- and it used to
@@ -269,6 +326,7 @@ bool CaptureManager::startCapture(int monitorIndex, bool captureCursor)
 	// built precisely so the first recording would start instantly.
 	if (source_ && monitorIndex == monitorIndex_ && captureCursor == captureCursor_)
 		return true;
+#endif
 
 	stopCapture();
 
@@ -289,11 +347,22 @@ obs_source_t *CaptureManager::createDisplaySource(int monitorIndex, const char *
 {
 	const char *id = platformCaptureId();
 
+	const std::vector<MonitorOption> monitors = enumerateMonitors();
+#if defined(__APPLE__)
+	if (monitorIndex < 0 || size_t(monitorIndex) >= monitors.size()) {
+		blog(LOG_ERROR, "[harpia] selected macOS display %d is unavailable", monitorIndex);
+		return nullptr;
+	}
+#endif
 	obs_data_t *settings = obs_data_create();
+#if defined(__APPLE__)
+	obs_data_set_bool(settings, "show_cursor", captureCursor_);
+	obs_data_set_bool(settings, "capture_audio", false);
+#else
 	obs_data_set_bool(settings, "capture_cursor", captureCursor_);
+#endif
 
 	// Apply the chosen display if the source supports selection.
-	const std::vector<MonitorOption> monitors = enumerateMonitors();
 	if (monitorIndex >= 0 && (size_t)monitorIndex < monitors.size()) {
 		const MonitorOption &m = monitors[monitorIndex];
 		if (m.isString)
@@ -323,6 +392,12 @@ obs_source_t *CaptureManager::createDisplaySource(int monitorIndex, const char *
 	obs_data_release(settings);
 	blog(LOG_INFO, "[harpia] display capture result: source=%s plugin-data=%s", sourceName.c_str(),
 	     src && !obs_obj_invalid(src) ? "ready" : "invalid-or-absent");
+#if defined(__APPLE__)
+	if (src && obs_obj_invalid(src)) {
+		obs_source_release(src);
+		return nullptr;
+	}
+#endif
 	return src;
 }
 

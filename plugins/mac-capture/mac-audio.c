@@ -25,8 +25,6 @@
 #define set_property AudioUnitSetProperty
 #define get_property AudioUnitGetProperty
 
-#define TEXT_AUDIO_INPUT obs_module_text("CoreAudio.InputCapture");
-#define TEXT_AUDIO_OUTPUT obs_module_text("CoreAudio.OutputCapture");
 #define TEXT_DEVICE obs_module_text("CoreAudio.Device")
 #define TEXT_DEVICE_DEFAULT obs_module_text("CoreAudio.Device.Default")
 
@@ -39,8 +37,6 @@ struct coreaudio_data {
 	bool au_initialized;
 	bool active;
 	bool default_device;
-	bool input;
-	bool no_devices;
 
 	uint32_t available_channels;
 	char **channel_names;
@@ -59,23 +55,6 @@ struct coreaudio_data {
 	obs_source_t *source;
 };
 
-static bool get_default_output_device(struct coreaudio_data *ca)
-{
-	struct device_list list;
-
-	memset(&list, 0, sizeof(struct device_list));
-	coreaudio_enum_devices(&list, false);
-
-	if (!list.items.num)
-		return false;
-
-	bfree(ca->device_uid);
-	ca->device_uid = bstrdup(list.items.array[0].value.array);
-
-	device_list_free(&list);
-	return true;
-}
-
 static bool find_device_id_by_uid(struct coreaudio_data *ca)
 {
 	UInt32 size = sizeof(AudioDeviceID);
@@ -91,20 +70,7 @@ static bool find_device_id_by_uid(struct coreaudio_data *ca)
 	if (!ca->device_uid)
 		ca->device_uid = bstrdup("default");
 
-	ca->default_device = false;
-	ca->no_devices = false;
-
-	/* have to do this because mac output devices don't actually exist */
-	if (astrcmpi(ca->device_uid, "default") == 0) {
-		if (ca->input) {
-			ca->default_device = true;
-		} else {
-			if (!get_default_output_device(ca)) {
-				ca->no_devices = true;
-				return false;
-			}
-		}
-	}
+	ca->default_device = astrcmpi(ca->device_uid, "default") == 0;
 
 	cf_uid = CFStringCreateWithCString(NULL, ca->device_uid, kCFStringEncodingUTF8);
 
@@ -701,10 +667,7 @@ static void coreaudio_try_init(struct coreaudio_data *ca)
 
 		ca->retry_time = 2000;
 
-		if (ca->no_devices)
-			blog(LOG_INFO, "coreaudio: no device found");
-		else
-			coreaudio_begin_reconnect(ca);
+		coreaudio_begin_reconnect(ca);
 	}
 }
 
@@ -746,13 +709,7 @@ static void coreaudio_uninit(struct coreaudio_data *ca)
 static const char *coreaudio_input_getname(void *unused)
 {
 	UNUSED_PARAMETER(unused);
-	return TEXT_AUDIO_INPUT;
-}
-
-static const char *coreaudio_output_getname(void *unused)
-{
-	UNUSED_PARAMETER(unused);
-	return TEXT_AUDIO_OUTPUT;
+	return obs_module_text("CoreAudio.InputCapture");
 }
 
 static void coreaudio_shutdown(struct coreaudio_data *ca)
@@ -775,10 +732,6 @@ static void coreaudio_destroy(void *data)
 
 	if (ca) {
 		coreaudio_shutdown(ca);
-		/* If the device is also used for monitoring, a cleanup is needed. */
-		if (!ca->input)
-			obs_source_audio_output_capture_device_changed(ca->source, NULL);
-
 		os_event_destroy(ca->exit_event);
 
 		if (ca->channel_map) {
@@ -814,9 +767,6 @@ static void coreaudio_update(void *data, obs_data_t *settings)
 	struct coreaudio_data *ca = data;
 	const char *new_id = obs_data_get_string(settings, "device_id");
 
-	if (!ca->input && strcmp(new_id, ca->device_uid) != 0)
-		obs_source_audio_output_capture_device_changed(ca->source, new_id);
-
 	coreaudio_shutdown(ca);
 
 	bfree(ca->device_uid);
@@ -837,7 +787,7 @@ static void coreaudio_defaults(obs_data_t *settings)
 	obs_data_set_default_bool(settings, "enable_downmix", true);
 }
 
-static void *coreaudio_create(obs_data_t *settings, obs_source_t *source, bool input)
+static void *coreaudio_create(obs_data_t *settings, obs_source_t *source)
 {
 	struct coreaudio_data *ca = bzalloc(sizeof(struct coreaudio_data));
 
@@ -852,7 +802,6 @@ static void *coreaudio_create(obs_data_t *settings, obs_source_t *source, bool i
 
 	ca->device_uid = bstrdup(obs_data_get_string(settings, "device_id"));
 	ca->source = source;
-	ca->input = input;
 	ca->enable_downmix = obs_data_get_bool(settings, "enable_downmix");
 
 	if (!ca->enable_downmix) {
@@ -863,20 +812,8 @@ static void *coreaudio_create(obs_data_t *settings, obs_source_t *source, bool i
 		ca->device_uid = bstrdup("default");
 
 	coreaudio_try_init(ca);
-	if (!ca->input)
-		obs_source_audio_output_capture_device_changed(source, ca->device_uid);
 
 	return ca;
-}
-
-static void *coreaudio_create_input_capture(obs_data_t *settings, obs_source_t *source)
-{
-	return coreaudio_create(settings, source, true);
-}
-
-static void *coreaudio_create_output_capture(obs_data_t *settings, obs_source_t *source)
-{
-	return coreaudio_create(settings, source, false);
 }
 
 static void coreaudio_fill_combo_with_inputs(const struct coreaudio_data *ca, obs_property_t *input_combo,
@@ -981,7 +918,7 @@ static bool coreaudio_downmix_changed(void *data, obs_properties_t *props, obs_p
 	return true;
 }
 
-static obs_properties_t *coreaudio_properties(bool input, void *data)
+static obs_properties_t *coreaudio_properties(void *data)
 {
 	struct coreaudio_data *ca = data;
 	obs_properties_t *props = obs_properties_create();
@@ -993,7 +930,7 @@ static obs_properties_t *coreaudio_properties(bool input, void *data)
 	property =
 		obs_properties_add_list(props, "device_id", TEXT_DEVICE, OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
 
-	coreaudio_enum_devices(&devices, input);
+	coreaudio_enum_devices(&devices);
 
 	if (devices.items.num)
 		obs_property_list_add_string(property, TEXT_DEVICE_DEFAULT, "default");
@@ -1021,38 +958,15 @@ static obs_properties_t *coreaudio_properties(bool input, void *data)
 	return props;
 }
 
-static obs_properties_t *coreaudio_input_properties(void *data)
-{
-	return coreaudio_properties(true, data);
-}
-
-static obs_properties_t *coreaudio_output_properties(void *data)
-{
-	return coreaudio_properties(false, data);
-}
-
 struct obs_source_info coreaudio_input_capture_info = {
 	.id = "coreaudio_input_capture",
 	.type = OBS_SOURCE_TYPE_INPUT,
 	.output_flags = OBS_SOURCE_AUDIO | OBS_SOURCE_DO_NOT_DUPLICATE,
 	.get_name = coreaudio_input_getname,
-	.create = coreaudio_create_input_capture,
+	.create = coreaudio_create,
 	.destroy = coreaudio_destroy,
 	.update = coreaudio_update,
 	.get_defaults = coreaudio_defaults,
-	.get_properties = coreaudio_input_properties,
+	.get_properties = coreaudio_properties,
 	.icon_type = OBS_ICON_TYPE_AUDIO_INPUT,
-};
-
-struct obs_source_info coreaudio_output_capture_info = {
-	.id = "coreaudio_output_capture",
-	.type = OBS_SOURCE_TYPE_INPUT,
-	.output_flags = OBS_SOURCE_AUDIO | OBS_SOURCE_DO_NOT_DUPLICATE | OBS_SOURCE_DO_NOT_SELF_MONITOR,
-	.get_name = coreaudio_output_getname,
-	.create = coreaudio_create_output_capture,
-	.destroy = coreaudio_destroy,
-	.update = coreaudio_update,
-	.get_defaults = coreaudio_defaults,
-	.get_properties = coreaudio_output_properties,
-	.icon_type = OBS_ICON_TYPE_AUDIO_OUTPUT,
 };

@@ -3,7 +3,8 @@
 
 No Qt, OBS SDK or GPU is required. Real shared modules use the renderer target
 names and the existing per-module POST_BUILD staging shape. The Windows repair
-copy must also restore a staged DLL without recompiling those modules.
+copy must restore a staged DLL without recompiling the renderer and discard
+obsolete OBS OpenGL files from existing Windows packages.
 
 Usage: python3 harpia/tests/graphicsruntime_test.py [path/to/cmake]
 """
@@ -94,11 +95,10 @@ add_custom_command(TARGET harpia-recorder POST_BUILD
         self.run_command([CMAKE, "--build", str(build), "--config", "Release", "--target", "harpia-recorder", "--parallel", "2"])
 
     def test_targeted_windows_build_repairs_and_refreshes_renderer(self):
-        source, build, runtime = self.fixture(("libobs-d3d11", "libobs-opengl"), windows=True)
+        source, build, runtime = self.fixture(("libobs-d3d11",), windows=True)
         self.build_recorder(build)
         d3d = runtime / "libobs-d3d11.dll"
-        opengl = runtime / "libobs-opengl.dll"
-        self.assertTrue(d3d.is_file() and opengl.is_file())
+        self.assertTrue(d3d.is_file())
         self.assertTrue((runtime / ("obs-ffmpeg-mux.exe" if os.name == "nt" else "obs-ffmpeg-mux")).is_file())
         renderer_binary = build / "artifacts" / "Release" / "libobs-d3d11.dll"
         recorder_binary = build / "artifacts" / "Release" / ("harpia-recorder.exe" if os.name == "nt" else "harpia-recorder")
@@ -106,10 +106,16 @@ add_custom_command(TARGET harpia-recorder POST_BUILD
         recorder_stamp = recorder_binary.stat().st_mtime_ns
         original = digest(d3d)
         d3d.unlink()
-        opengl.unlink()
+        old_renderer = runtime / "libobs-opengl.dll"
+        old_symbols = runtime / "libobs-opengl.pdb"
+        qt_opengl = runtime / "Qt6OpenGL.dll"
+        for path in (old_renderer, old_symbols, qt_opengl):
+            path.write_bytes(b"staged file")
         self.build_recorder(build)
         self.assertEqual(digest(d3d), original)
-        self.assertTrue(opengl.is_file())
+        self.assertFalse(old_renderer.exists())
+        self.assertFalse(old_symbols.exists())
+        self.assertEqual(qt_opengl.read_bytes(), b"staged file")
         self.assertEqual(renderer_binary.stat().st_mtime_ns, renderer_stamp)
         self.assertEqual(recorder_binary.stat().st_mtime_ns, recorder_stamp)
         # A renderer rebuild must replace the staged copy, not retain an old DLL.

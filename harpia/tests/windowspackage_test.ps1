@@ -41,6 +41,7 @@ try {
     foreach ($relative in @(
         'bin/64bit/harpia.exe', 'bin/64bit/obs.dll', 'bin/64bit/libobs-d3d11.dll',
         'bin/64bit/obs-ffmpeg-mux.exe', 'data/libobs/default.effect',
+        'data/obs-plugins/obs-filters/crop_filter.effect', 'data/obs-plugins/obs-filters/color.effect',
         'bin/64bit/Qt6Core.dll', 'bin/64bit/Qt6Gui.dll', 'bin/64bit/Qt6Widgets.dll',
         'bin/64bit/platforms/qwindows.dll', 'bin/64bit/vcruntime140.dll',
         'bin/64bit/vcruntime140_1.dll', 'bin/64bit/msvcp140.dll'
@@ -55,6 +56,7 @@ try {
 
     foreach ($relative in @(
         'bin/64bit/libobs-d3d11.dll', 'bin/64bit/obs.dll', 'bin/64bit/obs-ffmpeg-mux.exe',
+        'data/obs-plugins/obs-filters/crop_filter.effect', 'data/obs-plugins/obs-filters/color.effect',
         'data/libobs/default.effect', 'bin/64bit/platforms/qwindows.dll', 'bin/64bit/vcruntime140_1.dll'
     )) {
         $path = Join-Path $fixture $relative

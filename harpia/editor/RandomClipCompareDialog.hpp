@@ -28,6 +28,7 @@ public:
 		QSize canvas{1920, 1080};
 		double fps = 30.0;
 		QMap<QString, QString> scripts;
+		QColor backgroundColor = Qt::black;
 	};
 
 	explicit RandomClipCompareDialog(const Input &input, QWidget *parent = nullptr);

@@ -1,4 +1,6 @@
 #include "mac-sck-common.h"
+#include <CoreAudioTypes/CoreAudioTypes.h>
+#include <math.h>
 
 bool is_screen_capture_available(void)
 {
@@ -15,12 +17,15 @@ bool is_screen_capture_available(void)
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type
 {
-    if (self.sc != NULL) {
-        if (type == SCStreamOutputTypeScreen && !self.sc->audio_only) {
-            screen_stream_video_update(self.sc, sampleBuffer);
+    @synchronized(self) {
+        struct screen_capture *sc = self.sc;
+        if (!sc || stream != sc->disp)
+            return;
+        if (type == SCStreamOutputTypeScreen && !sc->audio_only) {
+            screen_stream_video_update(sc, sampleBuffer);
         } else if (@available(macOS 13.0, *)) {
             if (type == SCStreamOutputTypeAudio) {
-                screen_stream_audio_update(self.sc, sampleBuffer);
+                screen_stream_audio_update(sc, sampleBuffer);
             }
         }
     }
@@ -34,7 +39,7 @@ bool is_screen_capture_available(void)
             errorMessage = @"User stopped stream.";
             break;
         case SCStreamErrorNoCaptureSource:
-            errorMessage = @"Stream stopped as no capture source was not found.";
+            errorMessage = @"The selected capture source is no longer available.";
             break;
         default:
             errorMessage = [NSString stringWithFormat:@"Stream stopped with error %ld (\"%s\")", error.code,
@@ -44,11 +49,61 @@ bool is_screen_capture_available(void)
 
     MACCAP_LOG(LOG_WARNING, "%s", errorMessage.UTF8String);
 
-    self.sc->capture_failed = true;
-    obs_source_update_properties(self.sc->source);
+    obs_source_t *source = NULL;
+    @synchronized(self) {
+        if (self.sc && stream == self.sc->disp) {
+            self.sc->capture_failed = true;
+            source = obs_source_get_ref(self.sc->source);
+        }
+    }
+    if (source) {
+        obs_source_update_properties(source);
+        obs_source_release(source);
+    }
+}
+
+- (void)detach
+{
+    @synchronized(self) {
+        self.sc = NULL;
+    }
 }
 
 @end
+
+void screen_capture_stop_stream(struct screen_capture *sc)
+{
+    [sc->capture_delegate detach];
+    if (sc->stream_started && !sc->capture_failed) {
+        [sc->disp stopCaptureWithCompletionHandler:^(NSError *error) {
+            if (error && error.code != SCStreamErrorAttemptToStopStreamState)
+                MACCAP_ERR("Failed to stop stream: %s", error.localizedDescription.UTF8String);
+        }];
+    }
+    sc->stream_started = false;
+    sc->frame_ready = false;
+    [sc->disp release];
+    sc->disp = nil;
+    [sc->capture_delegate release];
+    sc->capture_delegate = nil;
+    [sc->stream_properties release];
+    sc->stream_properties = nil;
+    os_event_destroy(sc->stream_start_completed);
+    sc->stream_start_completed = NULL;
+}
+
+void screen_capture_release_content(struct screen_capture *sc)
+{
+    if (!sc->shareable_content_available)
+        return;
+
+    // The content callback can still be pending even when no list was returned.
+    os_sem_wait(sc->shareable_content_available);
+    [sc->shareable_content release];
+    sc->shareable_content = nil;
+    os_sem_destroy(sc->shareable_content_available);
+    sc->shareable_content_available = NULL;
+}
 
 #pragma mark - obs_properties
 
@@ -71,6 +126,7 @@ void screen_capture_build_content_list(struct screen_capture *sc, bool display_c
 
     os_sem_wait(sc->shareable_content_available);
     [sc->shareable_content release];
+    sc->shareable_content = nil;
     BOOL onScreenWindowsOnly = (display_capture) ? NO : !sc->show_hidden_windows;
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:onScreenWindowsOnly
                                                  completionHandler:new_content_received];
@@ -212,11 +268,22 @@ bool build_application_list(struct screen_capture *sc, obs_properties_t *props)
 
 API_AVAILABLE(macos(12.5)) void screen_stream_video_update(struct screen_capture *sc, CMSampleBufferRef sample_buffer)
 {
+    CVImageBufferRef image_buffer = CMSampleBufferGetImageBuffer(sample_buffer);
+    if (!image_buffer)
+        return;
+
     bool frame_detail_errored = false;
     float scale_factor = 1.0f;
     CGRect window_rect = {};
 
     CFArrayRef attachments_array = CMSampleBufferGetSampleAttachmentsArray(sample_buffer, false);
+    if (attachments_array && CFArrayGetCount(attachments_array) > 0) {
+        CFDictionaryRef attachments = CFArrayGetValueAtIndex(attachments_array, 0);
+        CFNumberRef value = attachments ? CFDictionaryGetValue(attachments, SCStreamFrameInfoStatus) : NULL;
+        int status;
+        if (value && CFNumberGetValue(value, kCFNumberIntType, &status) && status != SCFrameStatusComplete)
+            return;
+    }
     if (sc->capture_type == ScreenCaptureWindowStream && attachments_array != NULL &&
         CFArrayGetCount(attachments_array) > 0) {
         CFDictionaryRef attachments_dict = CFArrayGetValueAtIndex(attachments_array, 0);
@@ -255,11 +322,7 @@ API_AVAILABLE(macos(12.5)) void screen_stream_video_update(struct screen_capture
         }
     }
 
-    CVImageBufferRef image_buffer = CMSampleBufferGetImageBuffer(sample_buffer);
-
-    CVPixelBufferLockBaseAddress(image_buffer, 0);
     IOSurfaceRef frame_surface = CVPixelBufferGetIOSurface(image_buffer);
-    CVPixelBufferUnlockBaseAddress(image_buffer, 0);
 
     IOSurfaceRef prev_current = NULL;
 
@@ -318,35 +381,48 @@ API_AVAILABLE(macos(12.5)) void screen_stream_video_update(struct screen_capture
 void screen_stream_audio_update(struct screen_capture *sc, CMSampleBufferRef sample_buffer)
 {
     CMFormatDescriptionRef format_description = CMSampleBufferGetFormatDescription(sample_buffer);
+    if (!format_description)
+        return;
     const AudioStreamBasicDescription *audio_description =
         CMAudioFormatDescriptionGetStreamBasicDescription(format_description);
-
-    if (audio_description->mChannelsPerFrame < 1) {
-        MACCAP_ERR(
-            "screen_stream_audio_update: Received sample buffer has less than 1 channel per frame (mChannelsPerFrame set to '%d')\n",
-            audio_description->mChannelsPerFrame);
+    if (!audio_description || audio_description->mFormatID != kAudioFormatLinearPCM ||
+        !(audio_description->mFormatFlags & kAudioFormatFlagIsFloat) || audio_description->mBitsPerChannel != 32 ||
+        audio_description->mChannelsPerFrame == 0 || audio_description->mChannelsPerFrame > 2 ||
+        audio_description->mSampleRate <= 0)
         return;
+
+    const CMItemCount frames = CMSampleBufferGetNumSamples(sample_buffer);
+    const double timestamp = CMTimeGetSeconds(CMSampleBufferGetOutputPresentationTimeStamp(sample_buffer));
+    if (frames <= 0 || frames > (CMItemCount) UINT32_MAX || !isfinite(timestamp) || timestamp < 0)
+        return;
+
+    // ScreenCaptureKit is configured for mono/stereo. CoreMedia owns the
+    // buffers until the retained block is released after OBS copies them.
+    struct {
+        AudioBufferList list;
+        AudioBuffer second;
+    } audio_buffers = {};
+    CMBlockBufferRef block = NULL;
+    const OSStatus status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sample_buffer, NULL, &audio_buffers.list, sizeof(audio_buffers), NULL, NULL, 0, &block);
+    const bool planar = (audio_description->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    const bool stereo = audio_description->mChannelsPerFrame == 2;
+    const bool second_buffer = planar && stereo;
+    const size_t bytes_per_buffer = (size_t) frames * (stereo && !planar ? 2 : 1) * sizeof(float);
+    if (status == noErr && audio_buffers.list.mNumberBuffers == (second_buffer ? 2U : 1U) &&
+        audio_buffers.list.mBuffers[0].mData && audio_buffers.list.mBuffers[0].mDataByteSize >= bytes_per_buffer &&
+        (!second_buffer || (audio_buffers.second.mData && audio_buffers.second.mDataByteSize >= bytes_per_buffer))) {
+        struct obs_source_audio audio_data = {};
+        audio_data.data[0] = audio_buffers.list.mBuffers[0].mData;
+        if (second_buffer)
+            audio_data.data[1] = audio_buffers.second.mData;
+        audio_data.frames = (uint32_t) frames;
+        audio_data.speakers = stereo ? SPEAKERS_STEREO : SPEAKERS_MONO;
+        audio_data.samples_per_sec = (uint32_t) audio_description->mSampleRate;
+        audio_data.timestamp = (uint64_t) (timestamp * NSEC_PER_SEC);
+        audio_data.format = planar ? AUDIO_FORMAT_FLOAT_PLANAR : AUDIO_FORMAT_FLOAT;
+        obs_source_output_audio(sc->source, &audio_data);
     }
-
-    char *_Nullable bytes = NULL;
-    CMBlockBufferRef data_buffer = CMSampleBufferGetDataBuffer(sample_buffer);
-    size_t data_buffer_length = CMBlockBufferGetDataLength(data_buffer);
-    CMBlockBufferGetDataPointer(data_buffer, 0, &data_buffer_length, NULL, &bytes);
-
-    CMTime presentation_time = CMSampleBufferGetOutputPresentationTimeStamp(sample_buffer);
-
-    struct obs_source_audio audio_data = {};
-
-    for (uint32_t channel_idx = 0; channel_idx < audio_description->mChannelsPerFrame; ++channel_idx) {
-        uint32_t offset = (uint32_t) (data_buffer_length / audio_description->mChannelsPerFrame) * channel_idx;
-        audio_data.data[channel_idx] = (uint8_t *) bytes + offset;
-    }
-
-    audio_data.frames =
-        (uint32_t) (data_buffer_length / audio_description->mBytesPerFrame / audio_description->mChannelsPerFrame);
-    audio_data.speakers = audio_description->mChannelsPerFrame;
-    audio_data.samples_per_sec = (uint32_t) audio_description->mSampleRate;
-    audio_data.timestamp = (uint64_t) (CMTimeGetSeconds(presentation_time) * NSEC_PER_SEC);
-    audio_data.format = AUDIO_FORMAT_FLOAT_PLANAR;
-    obs_source_output_audio(sc->source, &audio_data);
+    if (block)
+        CFRelease(block);
 }

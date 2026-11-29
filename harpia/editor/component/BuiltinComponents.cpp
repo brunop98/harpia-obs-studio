@@ -1,5 +1,6 @@
 #include "BuiltinComponents.hpp"
 
+#include "KeyPressZoom.hpp"
 #include "TextBullets.hpp"
 #include "TextSubtitle.hpp"
 #include "TextTyping.hpp"
@@ -10,6 +11,7 @@
 #include "../timeline/Spotlight.hpp" // blurInPlace -- one blur in the program, not two
 #include "ComponentRegistry.hpp"
 
+#include <QByteArray>
 #include <QImage>
 #include <QPainter>
 
@@ -137,6 +139,66 @@ public:
 		// seconds would reach zero and then go negative, and a negative scale
 		// is a mirror, not a zoom.
 		io.xf.scale *= std::max(0.01, factor);
+	}
+};
+
+// Each press follows the same schedule regardless of evaluation order.
+constexpr int kMaxPresses = 100;
+constexpr double kMaxZoomRampMs = 10000;
+constexpr double kMaxZoomWaitMs = 60000;
+
+class KeyPressZoomComponent : public IComponent {
+public:
+	void evaluate(const EvalContext &ctx, ClipState &io) const override
+	{
+		const auto ms = [&ctx](const char *key, double fallback, double limit) {
+			return qint64(std::llround(std::clamp(ctx.f(key, fallback), 0.0, limit)));
+		};
+		const qint64 delay = ms("delayMs", 0, kMaxZoomWaitMs);
+		const qint64 elapsed = ctx.tMs - delay;
+		if (elapsed < 0)
+			return;
+		const qint64 available = ctx.durMs - delay;
+		const qint64 zoomIn = ms("zoomInMs", 80, kMaxZoomRampMs);
+		const qint64 hold = ms("holdMs", 160, kMaxZoomWaitMs);
+		const qint64 zoomOut = ms("zoomOutMs", 120, kMaxZoomRampMs);
+		const qint64 gap = ms("gapMs", 400, kMaxZoomWaitMs);
+		const bool steps = ctx.b("style");
+		const qint64 pressLength = zoomIn + hold + (steps ? 0 : zoomOut);
+		const qint64 cycle = pressLength + gap;
+		const qint64 firstPressAndReturn = zoomIn + hold + zoomOut;
+		if (available < firstPressAndReturn || (!steps && pressLength == 0))
+			return;
+
+		const qint64 thatFit = cycle > 0 ? 1 + (available - firstPressAndReturn) / cycle : 1;
+		qint64 count = std::min(thatFit, ms("maxPresses", 3, kMaxPresses));
+		if (count == 0)
+			return;
+		if (ctx.b("countMode"))
+			count = 1 + qChecksum(ctx.instanceId.toUtf8()) % count;
+
+		const qint64 lastPressEnd = (count - 1) * cycle + pressLength;
+		double pressAmount;
+		if (elapsed >= lastPressEnd) {
+			// Cumulative zoom returns to the base scale once after the last hold.
+			if (!steps || zoomOut == 0 || elapsed - lastPressEnd >= zoomOut)
+				return;
+			pressAmount = count * (1.0 - tlEaseAt(TlEase::EaseInOut, double(elapsed - lastPressEnd) / zoomOut));
+		} else {
+			const qint64 phase = elapsed % cycle;
+			double progress = 1.0;
+			if (phase < zoomIn)
+				progress = tlEaseAt(TlEase::EaseInOut, double(phase) / zoomIn);
+			else if (!steps && phase >= zoomIn + hold) {
+				const qint64 returning = phase - zoomIn - hold;
+				progress = returning < zoomOut ? 1.0 - tlEaseAt(TlEase::EaseInOut, double(returning) / zoomOut)
+							       : 0.0;
+			}
+			// In step mode the previous presses still contribute during the gap.
+			pressAmount = (steps ? elapsed / cycle : 0) + progress;
+		}
+		const double percent = steps ? ctx.f("stepPercent", 15.0) : ctx.f("punchPercent", 25.0);
+		io.xf.scale *= 1.0 + pressAmount * std::clamp(percent, 0.0, 100.0) / 100.0;
 	}
 };
 
@@ -826,6 +888,41 @@ void registerBuiltinComponents(ComponentRegistry &reg)
 					   "second. 10 makes it twice its size after ten "
 					   "seconds. Negative zooms out.")}};
 		t.make = [] { return std::unique_ptr<IComponent>(new AlwaysZoomComponent); };
+		reg.add(t);
+	}
+	{
+		ComponentType t;
+		t.id = QString::fromLatin1(kKeyPressZoomId);
+		t.displayName = QStringLiteral("Key Press Zoom");
+		t.category = QStringLiteral("Motion");
+		t.stage = Stage::Transform;
+		t.clipKinds = ClipKindVideo | ClipKindImage | ClipKindText;
+		t.help = QStringLiteral("Simulate repeated zoom key presses. The zoom follows the clip's own position and scale.");
+		t.props = {
+			{QStringLiteral("style"), QStringLiteral("Zoom style"), PropType::Choice, 0, 1, 0, false,
+			 QStringLiteral("Punch returns to the starting scale after each press. Step adds zoom with each press and returns after the last hold."),
+			 {QStringLiteral("Punch"), QStringLiteral("Step")}},
+			{QStringLiteral("punchPercent"), QStringLiteral("Punch zoom (%)"), PropType::Float, 0, 100, 25, false,
+			 QStringLiteral("In Punch mode, 25 makes the clip 25% larger during each hold.")},
+			{QStringLiteral("stepPercent"), QStringLiteral("Step zoom (%)"), PropType::Float, 0, 100, 15, false,
+			 QStringLiteral("In Step mode, add this percentage of the starting scale on each press.")},
+			{QStringLiteral("delayMs"), QStringLiteral("First press delay (ms)"), PropType::Int, 0, kMaxZoomWaitMs, 0, false,
+			 QStringLiteral("Wait this long from the start of the clip before the first press.")},
+			{QStringLiteral("zoomInMs"), QStringLiteral("Zoom in (ms)"), PropType::Int, 0, kMaxZoomRampMs, 80, false,
+			 QStringLiteral("Time to reach the new zoom level on each press. Use 0 for an instant jump.")},
+			{QStringLiteral("holdMs"), QStringLiteral("Hold (ms)"), PropType::Int, 0, kMaxZoomWaitMs, 160, false,
+			 QStringLiteral("Time to hold each press at its full zoom.")},
+			{QStringLiteral("zoomOutMs"), QStringLiteral("Zoom out (ms)"), PropType::Int, 0, kMaxZoomRampMs, 120, false,
+			 QStringLiteral("Time to return to the starting scale after each Punch or the final Step. Use 0 for an instant return.")},
+			{QStringLiteral("gapMs"), QStringLiteral("Gap (ms)"), PropType::Int, 0, kMaxZoomWaitMs, 400, false,
+			 QStringLiteral("Wait between presses, after the zoom-out in Punch mode or after the hold in Step mode.")},
+			{QStringLiteral("countMode"), QStringLiteral("Count mode"), PropType::Choice, 0, 1, 0, false,
+			 QStringLiteral("Fixed uses as many presses as fit up to the maximum. Random picks a count from 1 up to that limit and keeps it stable."),
+			 {QStringLiteral("Fixed"), QStringLiteral("Random")}},
+			{QStringLiteral("maxPresses"), QStringLiteral("Maximum presses"), PropType::Int, 1, kMaxPresses, 3, false,
+			 QStringLiteral("Limit how many presses a clip can play. The full sequence, including the return, must fit in the clip.")},
+		};
+		t.make = [] { return std::unique_ptr<IComponent>(new KeyPressZoomComponent); };
 		reg.add(t);
 	}
 	{

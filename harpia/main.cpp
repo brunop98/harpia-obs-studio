@@ -208,6 +208,7 @@ int main(int argc, char *argv[])
 	// Before any window exists: the role sizes in UiText are read off the base
 	// font, so a widget built first would keep the platform default.
 	harpia::applyTextScale(app);
+	harpia::installToolTipWrapping(app);
 
 	// One instance, and before ANY of the backend exists.
 	//

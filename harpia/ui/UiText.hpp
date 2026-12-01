@@ -13,6 +13,7 @@
 #include <QtGlobal>
 
 class QApplication;
+class QWidget;
 
 #include <QString>
 
@@ -22,6 +23,12 @@ namespace harpia {
 // window is constructed — role sizes below are read off the base font, so
 // widgets built earlier would be sized against the un-scaled one.
 void applyTextScale(QApplication &app);
+
+// Wrap long tooltips at display time, using the tooltip font.
+void installToolTipWrapping(QApplication &app);
+
+// Format plain text for a tooltip shown directly with QToolTip::showText.
+QString wrappedToolTip(const QString &text, const QWidget *widget);
 
 // A size in pixels for a stylesheet, as a multiple of the base font. Use the
 // named roles below rather than passing raw numbers, so a size means the same

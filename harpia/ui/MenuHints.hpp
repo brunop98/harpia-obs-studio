@@ -19,6 +19,8 @@
 // only shown while the entry is off. explainDisabled() installs the click
 // handler on the menu and turns hover tooltips on.
 
+#include "UiText.hpp"
+
 #include <QAction>
 #include <QEvent>
 #include <QMenu>
@@ -64,7 +66,7 @@ public:
 				if (why.isEmpty())
 					why = QStringLiteral("This is not available right now.");
 				if (e->type() == QEvent::MouseButtonRelease)
-					QToolTip::showText(me->globalPosition().toPoint(), why, menu_,
+					QToolTip::showText(me->globalPosition().toPoint(), wrappedToolTip(why, menu_), menu_,
 							   menu_->actionGeometry(a), 8000);
 				return true; // the click is answered, not swallowed by the menu
 			}

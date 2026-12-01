@@ -10,6 +10,8 @@
 // Status lines (what just happened, what is selected) are not explanations
 // and stay visible; this is for text that never changes.
 
+#include "UiText.hpp"
+
 #include <QLabel>
 #include <QString>
 #include <QToolButton>
@@ -43,7 +45,8 @@ inline QToolButton *questionHelp(const QString &accessibleName, const QString &t
 		"border-radius:8px;padding:0;}"
 		"QToolButton:hover,QToolButton:focus{color:#fff;border-color:#b4b9c1;}"));
 	QObject::connect(help, &QToolButton::clicked, help, [help]() {
-		QToolTip::showText(help->mapToGlobal(help->rect().bottomLeft()), help->toolTip(), help, help->rect());
+		QToolTip::showText(help->mapToGlobal(help->rect().bottomLeft()), wrappedToolTip(help->toolTip(), help),
+				   help, help->rect());
 	});
 	return help;
 }

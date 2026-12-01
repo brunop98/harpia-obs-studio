@@ -22,7 +22,7 @@ QString &testDir()
 } // namespace
 
 QJsonObject SoundPresets::toJson(const TimelineModel &m, const QString &name,
-				 const std::function<SoundRef(int)> &refOf)
+				 const std::function<SoundRef(int)> &refOf, const QVector<int> *presetLanes)
 {
 	QJsonObject o;
 	o[QStringLiteral("harpiaPreset")] = 1;
@@ -42,7 +42,10 @@ QJsonObject SoundPresets::toJson(const TimelineModel &m, const QString &name,
 		ro.remove(QStringLiteral("id"));
 		ro.remove(QStringLiteral("source"));
 		ro.remove(QStringLiteral("tag"));
-		ro[QStringLiteral("lane")] = -1;
+		const int lane = presetLanes ? presetLanes->value(r.lane, -1) : -1;
+		if (presetLanes && r.lane >= 0 && lane < 0)
+			continue;
+		ro[QStringLiteral("lane")] = lane;
 		if (r.trigger == TlSoundRule::Trigger::Tagged) {
 			const QString tn = m.tagName(r.tagId);
 			if (tn.isEmpty())
@@ -63,21 +66,38 @@ QJsonObject SoundPresets::toJson(const TimelineModel &m, const QString &name,
 }
 
 PresetMergeResult SoundPresets::merge(TimelineModel &m, const QJsonObject &preset,
-				      const std::function<int(const SoundRef &)> &sourceFor)
+				      const std::function<int(const SoundRef &)> &sourceFor, const QVector<int> *projectLanes)
 {
 	PresetMergeResult res;
 	for (const QJsonValue &tv : preset.value(QStringLiteral("tags")).toArray()) {
 		const QJsonObject to = tv.toObject();
 		const QString n = to.value(QStringLiteral("name")).toString().trimmed();
-		if (n.isEmpty() || m.tagNamed(n))
+		if (n.isEmpty())
 			continue;
-		m.ensureTag(n, QColor(to.value(QStringLiteral("color")).toString()));
+		const QColor color(to.value(QStringLiteral("color")).toString());
+		if (const TlTag *existing = m.tagNamed(n)) {
+			const int id = existing->id;
+			if (projectLanes && color.isValid())
+				for (TlTag &tag : m.tags)
+					if (tag.id == id) {
+						tag.color = color;
+						break;
+					}
+			continue;
+		}
+		m.ensureTag(n, color);
 		++res.tagsAdded;
 	}
 	for (const QJsonValue &rv : preset.value(QStringLiteral("rules")).toArray()) {
 		const QJsonObject ro = rv.toObject();
 		TlSoundRule r = soundRuleFromJson(ro);
-		r.lane = -1;
+		if (projectLanes && r.lane >= 0) {
+			r.lane = projectLanes->value(r.lane, -1);
+			if (r.lane < 0)
+				continue;
+		} else {
+			r.lane = -1;
+		}
 		if (r.trigger == TlSoundRule::Trigger::Tagged) {
 			const QString tn = ro.value(QStringLiteral("tagName")).toString();
 			r.tagId = m.ensureTag(tn);
@@ -95,12 +115,17 @@ PresetMergeResult SoundPresets::merge(TimelineModel &m, const QJsonObject &prese
 		if (r.soundName.isEmpty())
 			r.soundName = !ref.slot.isEmpty() ? ref.slot : QFileInfo(ref.file).fileName();
 		bool dup = false;
-		for (const TlSoundRule &e : m.soundRules)
-			if (e.trigger == r.trigger && e.transitionType == r.transitionType &&
-			    e.componentId == r.componentId && e.tagId == r.tagId && e.sourceId == r.sourceId) {
+		for (const TlSoundRule &e : m.soundRules) {
+			r.id = e.id;
+			const bool same = projectLanes ? r == e
+						      : e.trigger == r.trigger && e.transitionType == r.transitionType &&
+							e.componentId == r.componentId && e.tagId == r.tagId &&
+							e.sourceId == r.sourceId;
+			if (same) {
 				dup = true;
 				break;
 			}
+		}
 		if (dup) {
 			++res.rulesSkipped;
 			continue;

@@ -47,6 +47,7 @@ public:
 	~SubtitleDialog() override;
 
 	void setTargets(const QVector<Target> &targets);
+	void setProjectStyle(const std::optional<TlText> &style);
 
 	// The picture the preview draws captions over: the editor's current frame
 	// and the project's canvas size, so text size and position read true.
@@ -95,6 +96,7 @@ private:
 
 	QVector<Target> targets_;
 	SpeechTranscriber *transcriber_ = nullptr;
+	std::optional<TlText> projectStyle_;
 
 	// Job state.
 	int targetIdx_ = -1;

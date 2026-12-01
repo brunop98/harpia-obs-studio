@@ -6,8 +6,8 @@
 // A preset never stores project-specific ids. A tag is written by name (and
 // colour), a Tagged rule refers to its tag by name, and a rule's sound is
 // written as a Sound Library slot when it came from one ("Whoosh"), or as the
-// file's path otherwise. A lane restriction is dropped: lane 3 of one
-// project means nothing in another.
+// file's path otherwise. Project presets remap lane restrictions through the
+// saved track layout. Standalone sound presets apply across lanes.
 //
 // Loading MERGES: tags match by name (case-insensitive) so nothing doubles,
 // and a rule identical to one the project already has is skipped.
@@ -42,12 +42,14 @@ struct PresetMergeResult {
 class SoundPresets {
 public:
 	static QJsonObject toJson(const TimelineModel &m, const QString &name,
-				  const std::function<SoundRef(int sourceId)> &refOf);
+				  const std::function<SoundRef(int sourceId)> &refOf,
+				  const QVector<int> *presetLanes = nullptr);
 
 	// Merge a preset into `m`. `sourceFor` turns a sound reference into a
 	// media-pool id in this project (registering the file if needed), or -1.
 	static PresetMergeResult merge(TimelineModel &m, const QJsonObject &preset,
-				       const std::function<int(const SoundRef &)> &sourceFor);
+				       const std::function<int(const SoundRef &)> &sourceFor,
+				       const QVector<int> *projectLanes = nullptr);
 
 	// The store: <app data>/presets/<name>.json.
 	static QString dir();

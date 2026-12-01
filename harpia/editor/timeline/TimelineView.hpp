@@ -644,6 +644,7 @@ private:
 	void changeEvent(QEvent *e) override; // drop the cache when the widget font changes
 
 	void commitEdit(); // clipsChanged + editCommitted, for a finished action
+	void syncTransitionDefaults(bool applyToNewOverlaps);
 
 	void drawRuler(QPainter &p) const;
 	void drawMarkers(QPainter &p) const;
@@ -804,6 +805,7 @@ private:
 
 	// ---- data ----
 	TimelineModel model_;
+	QSet<quint64> incomingOverlaps_;
 	QHash<int, QVector<QImage>> srcThumbs_;
 	QHash<int, QString> missingSources_; // live media status, independent of undoable edits
 	// Filmstrip tiles pre-scaled to their painted size, so playback repaints

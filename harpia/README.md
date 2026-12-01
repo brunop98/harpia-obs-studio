@@ -215,6 +215,12 @@ Three modes, each one step up from the last:
   Missing media never interrupts opening: affected clips display **Missing**.
   Right-click a clip, Random Clip option, or source and choose **Find missing file…**
   to restore all references to that file while retaining trims, effects and animation.
+- **Project presets:** **File → Project presets…** saves the current setup under
+  a name and loads presets into an open project. **File → New project from
+  preset…** starts a fresh edit with that setup. Presets include the horizontal
+  or vertical canvas, frame rate, track settings, tags, sound rules, text and
+  subtitle styles, transitions and export defaults. New text uses its project
+  style automatically.
 - **Right-click menus:** common clip actions stay at the top. Timing, Organize,
   Tags, Audio and captions, and Export collect related commands in one level of
   submenus for video, image, text and effect clips. Track menus group audio,

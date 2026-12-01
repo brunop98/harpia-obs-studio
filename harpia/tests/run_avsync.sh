@@ -197,11 +197,13 @@ for name in separateclips separateexport; do
   -o "$WORK/${name}_test" $WLF
 done
 
-# File > New project reuses the reset path without losing work on Cancel.
-g++ -std=c++17 -O1 -fPIC -w -DHARPIA_HAVE_QJS=1 -I"$H" -I"$QJS" -I"$ROOT" $WCF \
-	"$HERE/newprojectwindow_test.cpp" \
-	-Wl,--start-group "$WORK/win/libeditor.a" "$QJSLIB/libqjs.a" -Wl,--end-group \
-	-o "$WORK/newprojectwindow_test" $WLF
+# New projects, and saving and applying project presets through the editor.
+for name in newprojectwindow projectpresetswindow; do
+ g++ -std=c++17 -O1 -fPIC -w -DHARPIA_HAVE_QJS=1 -I"$H" -I"$QJS" -I"$ROOT" $WCF \
+  "$HERE/${name}_test.cpp" \
+  -Wl,--start-group "$WORK/win/libeditor.a" "$QJSLIB/libqjs.a" -Wl,--end-group \
+  -o "$WORK/${name}_test" $WLF
+done
 
 # Spark goes through the real Export dialog, batch runner, and encoded frames.
 g++ -std=c++17 -O1 -fPIC -w -DHARPIA_HAVE_QJS=1 -I"$H" -I"$QJS" -I"$ROOT" $WCF \
@@ -366,6 +368,7 @@ rc=0
 QT_QPA_PLATFORM=offscreen "$WORK/separateclips_test" || rc=1
 QT_QPA_PLATFORM=offscreen "$WORK/separateexport_test" "$WORK" || rc=1
 QT_QPA_PLATFORM=offscreen "$WORK/newprojectwindow_test" "$WORK" || rc=1
+QT_QPA_PLATFORM=offscreen "$WORK/projectpresetswindow_test" || rc=1
 QT_QPA_PLATFORM=offscreen "$WORK/sparkexport_test" "$WORK" || rc=1
 if [ -n "${OBS_LIB_DIR:-}" ]; then
  QT_QPA_PLATFORM=offscreen "$WORK/presetgpu_test" || rc=1

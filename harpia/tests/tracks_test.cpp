@@ -111,12 +111,12 @@ static TimelineModel threeLanes()
 	return m;
 }
 
-// Drag the only clip on `from` onto the middle of lane `to`.
-static void dragClipToLane(TimelineView &v, int from, int to)
+// Drag the only clip on `from` to a position measured from the middle of `to`.
+static void dragClipToLane(TimelineView &v, int from, int to, int yOffset = 0)
 {
 	const QRect r = v.clipRectForTest(from, 0);
 	const QPoint start(r.center());
-	const QPoint end(r.center().x() + 30, v.clipRectForTest(to, 0).center().y());
+	const QPoint end(r.center().x() + 30, v.clipRectForTest(to, 0).center().y() + yOffset);
 	press(&v, start);
 	moveTo(&v, start + QPoint(8, 0));
 	moveTo(&v, end);
@@ -206,6 +206,40 @@ int main(int argc, char **argv)
 		click(&v, am.center());
 		ok(v.model().tracks[3].muted && !v.model().tracks[3].hidden,
 		   "an audio lane's second switch is Mute, and does not hide it");
+	}
+
+	std::printf("\n-- effect clips can be dragged onto a short FX lane --\n");
+	{
+		TlTrack upper = track(TlTrack::Kind::Effect, "Grade");
+		TlTrack lower = track(TlTrack::Kind::Effect, "Glow");
+		TlClip effect = clipAt(0);
+		effect.type = TlClip::Type::Effect;
+		upper.clips.append(effect);
+		effect.outStartMs = 10000;
+		lower.clips.append(effect);
+		TimelineModel m;
+		m.tracks = {upper, lower};
+
+		v.setModel(m);
+		dragClipToLane(v, 1, 0, -6);
+		ok(v.model().tracks.size() == 2 && v.model().tracks[0].clips.size() == 2 &&
+			   v.model().tracks[1].clips.isEmpty(),
+		   "an off-center drop toward the top of the FX lane moves the clip there");
+
+		v.setModel(m);
+		dragClipToLane(v, 0, 1, 6);
+		ok(v.model().tracks.size() == 2 && v.model().tracks[1].clips.size() == 2 &&
+			   v.model().tracks[0].clips.isEmpty(),
+		   "an off-center drop toward the bottom of the FX lane moves the clip there");
+
+		v.setModel(m);
+		const QRect upperClip = v.clipRectForTest(0, 0);
+		const QRect lowerClip = v.clipRectForTest(1, 0);
+		const int gapY = (upperClip.bottom() + lowerClip.top()) / 2;
+		dragClipToLane(v, 1, 0, gapY - upperClip.center().y());
+		ok(v.model().tracks.size() == 3 && v.model().tracks[1].kind == TlTrack::Kind::Effect &&
+			   v.model().tracks[1].clips.size() == 1,
+		   "a drop in the gap between FX lanes inserts a new FX lane");
 	}
 
 	std::printf("\n-- your lanes stay; only lanes that made themselves go --\n");

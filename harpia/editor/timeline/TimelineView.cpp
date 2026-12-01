@@ -16,6 +16,7 @@
 
 #include "../../ui/SearchPicker.hpp"
 #include "../../ui/UiIcons.hpp"
+#include "../../ui/UiText.hpp"
 #include "../../ui/ColorField.hpp"
 #include "../../ui/MenuHints.hpp"
 #include "../TimeText.hpp"
@@ -159,9 +160,11 @@ TimelineView::TimelineView(QWidget *parent) : QWidget(parent)
 	// Drop a video or an image straight onto the lanes.
 	setAcceptDrops(true);
 	setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-	setToolTip(QStringLiteral("Drag clips to move · drag an edge to trim · right-click to split · "
-				  "double-click above the time ruler to add a marker · right-click the ruler for markers and video end · "
-				  "scroll to zoom, middle-drag or Shift+scroll to pan, Alt+scroll to move the lanes"));
+	setToolTip(QStringLiteral("Drag clips to move · Drag an edge to trim · Right-click to split\n"
+				  "Double-click above the time ruler to add a marker\n"
+				  "Right-click the ruler for markers and video end\n"
+				  "Scroll to zoom · Middle-drag or Shift+scroll to pan\n"
+				  "Alt+scroll to move the lanes"));
 	setAccessibleDescription(QStringLiteral("Timeline. Add markers by double-clicking the upper ruler, "
 					       "or right-click the ruler to add markers and set the video end."));
 	anim_ = new QTimer(this);
@@ -332,6 +335,7 @@ int TimelineView::editClipsAt(const QVector<QPair<int, int>> &which,
 	}
 	if (n) {
 		applySpeedRipple(model_, before);
+		syncTransitionDefaults(true);
 		update();
 		emit clipsChanged();
 	}
@@ -363,6 +367,7 @@ void TimelineView::setModel(const TimelineModel &m)
 	selectedMarkerMs_ = -1;
 	selectedEndMarker_ = false;
 	model_ = m;
+	syncTransitionDefaults(false);
 	instances_.reset(model_);
 	selHeaderTrack_ = -1;
 	selTrack_ = selClip_ = -1;
@@ -1131,8 +1136,34 @@ void TimelineView::commitEdit()
 	// not remain armed for a later Delete or Copy after that edit.
 	if (hasSelection())
 		selHeaderTrack_ = -1;
+	syncTransitionDefaults(true);
 	emit clipsChanged();
 	emit editCommitted();
+}
+
+void TimelineView::syncTransitionDefaults(bool applyToNewOverlaps)
+{
+	const auto &style = model_.defaults.transition;
+	if (!style || *style == TlTransition{}) {
+		incomingOverlaps_.clear();
+		return;
+	}
+	QSet<quint64> current;
+	for (TlTrack &track : model_.tracks) {
+		if (track.kind != TlTrack::Kind::Video || track.clips.size() < 2)
+			continue;
+		const auto overlaps = track.overlapsBefore();
+		for (int i = 0; i < overlaps.size(); ++i) {
+			if (overlaps[i] <= 0)
+				continue;
+			TlClip &clip = track.clips[i];
+			current.insert(clip.objectId);
+			if (applyToNewOverlaps && !track.locked && !incomingOverlaps_.contains(clip.objectId) &&
+			    clip.transition == TlTransition{})
+				clip.transition = *style;
+		}
+	}
+	incomingOverlaps_.swap(current);
 }
 
 void TimelineView::setPlayhead(qint64 outMs)
@@ -1398,14 +1429,20 @@ TimelineView::DropTarget TimelineView::dropTargetAt(int y, TlTrack::Kind kind) c
 		return d;
 	}
 	const int band = std::max(3, lp_.dropBandPx);
+	const auto bandForLane = [this, kind, band](int track) {
+		// Leave at least half of a short FX lane available for effect clips.
+		if (kind == TlTrack::Kind::Effect && model_.tracks[track].kind == kind)
+			return std::min(band, laneHeight(track) / 4);
+		return band;
+	};
 	const QRect first = laneRect(lo);
 	const QRect last = laneRect(hi - 1);
 
-	if (y < first.top() + band) {
+	if (y < first.top() + bandForLane(lo)) {
 		d.newTrackAt = lo; // above the top lane of the group
 		return d;
 	}
-	if (y > last.bottom() - band) {
+	if (y > last.bottom() - bandForLane(hi - 1)) {
 		d.newTrackAt = hi; // below the bottom lane of the group
 		return d;
 	}
@@ -1413,11 +1450,12 @@ TimelineView::DropTarget TimelineView::dropTargetAt(int y, TlTrack::Kind kind) c
 		const QRect l = laneRect(i);
 		if (y < l.top() || y > l.bottom())
 			continue;
-		if (y < l.top() + band && i > lo) {
+		const int laneBand = bandForLane(i);
+		if (y < l.top() + laneBand && i > lo) {
 			d.newTrackAt = i; // between i-1 and i
 			return d;
 		}
-		if (y > l.bottom() - band && i + 1 < hi) {
+		if (y > l.bottom() - laneBand && i + 1 < hi) {
 			d.newTrackAt = i + 1;
 			return d;
 		}
@@ -3956,7 +3994,7 @@ void TimelineView::mouseMoveEvent(QMouseEvent *e)
 			? QStringLiteral("Video end · %1\nDrag to set where playback and full exports end. Right-click to reset.").arg(timeTextCentis(hit.timeMs))
 			: QStringLiteral("%1 · %2\nDrag to move · double-click to rename · Delete to remove.").arg(markerLabel(hit.timeMs), timeTextCentis(hit.timeMs))
 			: QStringLiteral("Double-click to add a marker. Right-click for markers and video end.");
-		QToolTip::showText(e->globalPosition().toPoint(), tip, this, markerBandRect());
+		QToolTip::showText(e->globalPosition().toPoint(), wrappedToolTip(tip, this), this, markerBandRect());
 		return;
 	}
 	// A fade grip lights up under the cursor, and claims the cursor shape from
@@ -4554,6 +4592,7 @@ void TimelineView::setSelectionSpeed(double speed)
 		c.outStartMs = anchor + qint64(std::llround((c.outStartMs - anchor) / factor));
 		c.clampFades();
 	}
+	syncTransitionDefaults(true);
 	clampView();
 	update();
 	emit clipsChanged(); // Inspector coalesces continuous edits into one undo step
@@ -5056,6 +5095,7 @@ void TimelineView::nudgeSelection(qint64 deltaMs)
 	}
 	for (const auto &p : sel)
 		model_.tracks[p.first].clips[p.second].outStartMs += deltaMs;
+	syncTransitionDefaults(true);
 	clampView();
 	updateGeometry();
 	update();
@@ -5541,7 +5581,8 @@ void TimelineView::makeTransitionWithNext(int track, int clip)
 	// A second, or a third of the shorter clip if that is less -- an overlap
 	// longer than either clip has nothing left to fade from.
 	const qint64 shorter = std::min(t.clips[clip].outDurationMs(), t.clips[nx].outDurationMs());
-	const qint64 want = std::max<qint64>(kMinClipMs, std::min<qint64>(1000, shorter / 3));
+	const int preferred = model_.defaults.transitionMs > 0 ? model_.defaults.transitionMs : 1000;
+	const qint64 want = std::max<qint64>(kMinClipMs, std::min<qint64>(preferred, shorter / 3));
 	// Close any gap first, then overlap by `want`.
 	const qint64 shift = t.clips[nx].outStartMs - (t.clips[clip].outEndMs() - want);
 	if (shift == 0)

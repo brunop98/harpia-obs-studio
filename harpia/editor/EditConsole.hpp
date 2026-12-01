@@ -62,7 +62,7 @@ public:
 	};
 
 	// False in a build without the scripting engine: run() then fails with a
-	// message saying so, and the window hides the console button.
+	// message saying so, and the editor omits the Console menu entry.
 	static bool available();
 
 	// Run one snippet. Never throws; never touches anything but the copy in

@@ -357,6 +357,10 @@ target_sources(
     editor/AudioRetimer.cpp
     editor/AudioRetimer.hpp
     editor/ExportOptionsDialog.cpp
+    editor/ProjectPresetDialog.cpp
+    editor/ProjectPresetDialog.hpp
+    editor/ProjectPresets.cpp
+    editor/ProjectPresets.hpp
     editor/ExportOptionsDialog.hpp
     editor/VideoEditorWindow.cpp
     editor/VideoEditorWindow.hpp

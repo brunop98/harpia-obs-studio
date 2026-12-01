@@ -42,6 +42,7 @@
 #include "EditorDialogScope.hpp"
 #include "EditorFileDialog.hpp"
 #include "ExportOptionsDialog.hpp"
+#include "ProjectPresetDialog.hpp"
 #include "timeline/Spark.hpp"
 #include "timeline/SeparateClips.hpp"
 #include "BatchExport.hpp"
@@ -1371,10 +1372,12 @@ VideoEditorWindow::VideoEditorWindow(const QString &inPath, const QStringList &l
 	voMixRow->addWidget(voOrigVolLabel_);
 	connect(voOrigVol_, &QSlider::valueChanged, this, [this](int v) {
 		voOrigVolLabel_->setText(QStringLiteral("%1%").arg(v));
+		scheduleSnapshot();
 	});
 	voDuck_ = new QCheckBox(QStringLiteral("Duck original under narration"), this);
 	voDuck_->setToolTip(QStringLiteral("Automatically dip the video's audio while narration plays"));
 	voMixRow->addWidget(voDuck_);
+	connect(voDuck_, &QCheckBox::toggled, this, &VideoEditorWindow::scheduleSnapshot);
 	voMixRow->addStretch(1);
 	audioLayout->addLayout(voMixRow);
 
@@ -1627,15 +1630,6 @@ VideoEditorWindow::VideoEditorWindow(const QString &inPath, const QStringList &l
 	randomBtn_->setVisible(false); // Multi-Cut and Full editing
 	connect(randomBtn_, &QPushButton::clicked, this, &VideoEditorWindow::openRandomizePanel);
 	toolbar_->addWidget(randomBtn_, ToolbarLayout::Zone::Left);
-	// The editing console: exact numbers and whole-timeline edits by typing,
-	// and the same lines saved as templates for the next project.
-	consoleBtn_ = new QPushButton(QStringLiteral("Console"), this);
-	consoleBtn_->setToolTip(QStringLiteral(
-		"A line of JavaScript against the timeline (Ctrl+`): clip.position = [500, 300], "
-		"clips.forEach(c => c.scale = 1.1), run(\"template\"). Each line is one undo step."));
-	consoleBtn_->setVisible(false); // Full editing only, and only with an engine
-	connect(consoleBtn_, &QPushButton::clicked, this, &VideoEditorWindow::openConsole);
-	toolbar_->addWidget(consoleBtn_, ToolbarLayout::Zone::Left);
 	toolbar_->addWidget(cropToggle_, ToolbarLayout::Zone::Left);
 	toolbar_->addWidget(resetCrop, ToolbarLayout::Zone::Left);
 	// What the output is: size and length. Read while editing, so it is as
@@ -4067,6 +4061,9 @@ int VideoEditorWindow::addAudioSource(const QString &path, int replaceMissingId)
 	const QString dir = sessionAudioDir();
 	if (dir.isEmpty())
 		return -1;
+	// Sound rules and live narration use zero as a sentinel.
+	if (replaceMissingId < 0)
+		nextSourceId_ = std::max(nextSourceId_, 1);
 	const int id = sourceImportId(replaceMissingId);
 	if (id < 0) {
 		return -1;
@@ -4530,18 +4527,9 @@ void VideoEditorWindow::loadPreset(const QString &name)
 	if (!fullEdit())
 		setEditMode(EditMode::Full);
 	PresetMergeResult res;
-	auto sourceFor = [this](const SoundRef &r) -> int {
-		if (!r.slot.isEmpty())
-			return librarySoundSource(r.slot);
-		if (r.file.isEmpty())
-			return -1;
-		const QString want = QFileInfo(r.file).absoluteFilePath();
-		for (const EditorSource &es : sources_)
-			if (QFileInfo(es.origPath).absoluteFilePath() == want || QFileInfo(es.path).absoluteFilePath() == want)
-				return es.id;
-		return QFileInfo(r.file).isFile() ? addAudioSource(r.file) : -1;
-	};
-	timelineView_->editModel([&](TimelineModel &m) { res = SoundPresets::merge(m, p, sourceFor); });
+	timelineView_->editModel([&](TimelineModel &m) {
+		res = SoundPresets::merge(m, p, [this](const SoundRef &ref) { return sourceForPresetSound(ref); });
+	});
 	QString msg = QStringLiteral("Preset “%1”: %2 tag(s) and %3 rule(s) added")
 			      .arg(name)
 			      .arg(res.tagsAdded)
@@ -4553,6 +4541,23 @@ void VideoEditorWindow::loadPreset(const QString &name)
 	if (infoLabel_)
 		infoLabel_->setText(msg + QLatin1Char('.'));
 	showSoundsTab();
+}
+
+int VideoEditorWindow::sourceForPresetSound(const SoundRef &ref)
+{
+	if (!ref.slot.isEmpty()) {
+		const int id = librarySoundSource(ref.slot);
+		const EditorSource *source = sourceById(id);
+		return source && !source->missing ? id : -1;
+	}
+	if (ref.file.isEmpty())
+		return -1;
+	const QString want = QFileInfo(ref.file).absoluteFilePath();
+	for (const EditorSource &source : sources_)
+		if (source.id > 0 && !source.missing && source.librarySlot.isEmpty() &&
+		    (QFileInfo(source.origPath).absoluteFilePath() == want || QFileInfo(source.path).absoluteFilePath() == want))
+			return source.id;
+	return QFileInfo(want).isFile() ? addAudioSource(want) : -1;
 }
 
 void VideoEditorWindow::addSoundRule(TlSoundRule r, int sourceId, const QString &name)
@@ -5766,6 +5771,8 @@ void VideoEditorWindow::addRandomTextClip()
 	c.text.text = QStringLiteral("Your text");
 	c.text.random = true;
 	c.text.variations = {QStringLiteral("Your other text")}; // two versions from the start
+	if (const auto &style = timelineView_->model().defaults.textStyle)
+		text_style_presets::applyStyle(*style, c.text);
 	timelineView_->addClipOnFreeLane(TlTrack::Kind::Video, c);
 	previewVariant_ = 0;
 	syncPreviewTransformTarget();
@@ -6732,7 +6739,12 @@ void VideoEditorWindow::applyProjectFormat()
 		st.setValue(QStringLiteral("editor/projectFps"), projFps_);
 	else
 		st.remove(QStringLiteral("editor/projectFps"));
+	refreshProjectFormat();
+	commitSnapshot();
+}
 
+void VideoEditorWindow::refreshProjectFormat()
+{
 	if (timelineView_)
 		timelineView_->setFrameRate(timelineFps());
 
@@ -10539,6 +10551,7 @@ void VideoEditorWindow::openSubtitles()
 		t.name = s->name.isEmpty() ? QFileInfo(s->path).fileName() : s->name;
 		targets.append(t);
 	}
+	subtitleDialog_->setProjectStyle(timelineView_->model().defaults.subtitleStyle);
 	subtitleDialog_->setTargets(targets);
 	subtitleDialog_->setPreviewBackground(lastPreviewRaw_, timelineCanvasSize());
 	subtitleDialog_->show();
@@ -10594,6 +10607,12 @@ void VideoEditorWindow::buildMenuBar(QVBoxLayout *root)
 	auto *newProject = keyed(file->addAction(QStringLiteral("New project")), "project.new");
 	newProject->setObjectName(QStringLiteral("newProjectAction"));
 	connect(newProject, &QAction::triggered, this, run("project.new"));
+	auto *newFromPreset = file->addAction(QStringLiteral("New project from preset…"));
+	newFromPreset->setObjectName(QStringLiteral("newProjectFromPresetAction"));
+	connect(newFromPreset, &QAction::triggered, this, [this]() { startNewProject(true); });
+	auto *projectPresets = file->addAction(QStringLiteral("Project presets…"));
+	projectPresets->setObjectName(QStringLiteral("projectPresetsAction"));
+	connect(projectPresets, &QAction::triggered, this, &VideoEditorWindow::openProjectPresets);
 	connect(file->addAction(QStringLiteral("Load project…")), &QAction::triggered, this,
 		[this]() { openProjBtn_->click(); });
 	connect(keyed(file->addAction(QStringLiteral("Save project")), "project.save"), &QAction::triggered, this,
@@ -10631,8 +10650,6 @@ void VideoEditorWindow::buildMenuBar(QVBoxLayout *root)
 						  "in Simple Trim. Press Multi-Cut or Full editing at the top."));
 	connect(keyed(randomizeAct_, "timeline.randomize"), &QAction::triggered, this,
 		&VideoEditorWindow::openRandomizePanel);
-	connect(keyed(fullOnly(edit->addAction(QStringLiteral("Console"))), "view.console"), &QAction::triggered, this,
-		&VideoEditorWindow::openConsole);
 
 	// ---- Add: the same menu the Add button shows ----
 	if (addMenuBtn_ && addMenuBtn_->menu()) {
@@ -10710,6 +10727,11 @@ void VideoEditorWindow::buildMenuBar(QVBoxLayout *root)
 	tools->addSeparator();
 	connect(keyed(tools->addAction(QStringLiteral("Keyboard shortcuts…")), "view.shortcuts"), &QAction::triggered,
 		this, &VideoEditorWindow::openShortcutPanel);
+	if (EditConsole::available()) {
+		QAction *console = keyed(fullOnly(tools->addAction(QStringLiteral("Console"))), "view.console");
+		console->setToolTip(QStringLiteral("Run JavaScript on the timeline. Each line is one undo step."));
+		connect(console, &QAction::triggered, this, &VideoEditorWindow::openConsole);
+	}
 	connect(tools->addAction(QStringLiteral("Developer panel")), &QAction::triggered, this, [this]() {
 		if (devBtn_)
 			devBtn_->click();
@@ -11373,6 +11395,8 @@ void VideoEditorWindow::addTextClip()
 	c.srcEndMs = 4000; // a 4s caption by default
 	c.outStartMs = timelinePlayheadMs();
 	c.text.text = QStringLiteral("Your text");
+	if (const auto &style = timelineView_->model().defaults.textStyle)
+		text_style_presets::applyStyle(*style, c.text);
 	// Never over a clip that is already there: a free lane, or a new one.
 	timelineView_->addClipOnFreeLane(TlTrack::Kind::Video, c);
 	syncPreviewTransformTarget();
@@ -12407,6 +12431,7 @@ void VideoEditorWindow::openConsole()
 		lay->addLayout(btns);
 
 		p->resize(640, 420);
+		window_screen::placeAtClick(*p, frameGeometry().center(), this);
 		consolePanel_ = p;
 		consolePrint(QStringLiteral("// Editing console. Click a clip to see its name; help() lists what you can set."),
 			     ConsoleTone::Comment);
@@ -12416,9 +12441,10 @@ void VideoEditorWindow::openConsole()
 					    "green = applied, red = error."),
 			     ConsoleTone::Comment);
 	}
-	if (!consolePanel_->isVisible() && consoleBtn_)
-		consolePanel_->move(consoleBtn_->mapToGlobal(QPoint(0, consoleBtn_->height() + 6)));
-	consolePanel_->show();
+	if (consolePanel_->isMinimized())
+		consolePanel_->showNormal();
+	else
+		consolePanel_->show();
 	consolePanel_->raise();
 	consolePanel_->activateWindow();
 	consoleIn_->setFocus();
@@ -12544,7 +12570,8 @@ bool VideoEditorWindow::hasUnsavedEdits() const
 		const TimelineModel &model = timelineView_->model();
 		if (!model.isEmpty() || !model.tags.isEmpty() || !model.soundRules.isEmpty() ||
 		    !model.markers.isEmpty() || model.hasVideoEnd() ||
-		    (fullEdit() && !model.tracks.isEmpty()) || model.backgroundColor != savedProjectBackground_)
+		    (fullEdit() && !model.tracks.isEmpty()) || model.backgroundColor != savedProjectBackground_ ||
+		    !(model.defaults == TlProjectDefaults{}))
 			return true; // track layouts and timeline metadata are edits too
 	}
 	if (projCanvas_.isValid() || projFps_ >= 1.0)
@@ -13677,8 +13704,6 @@ void VideoEditorWindow::setEditMode(EditMode m)
 		randomBtn_->setVisible(canShuffle);
 	if (!canShuffle && randomPanel_)
 		randomPanel_->hide(); // its target just went away
-	if (consoleBtn_)
-		consoleBtn_->setVisible(full && EditConsole::available());
 	if (!full && consolePanel_)
 		consolePanel_->hide();
 	if (muteBtn_)
@@ -14518,13 +14543,21 @@ void VideoEditorWindow::onAutoCut()
 
 void VideoEditorWindow::onNewProject()
 {
-	if (deferUntilLoaded([this]() { onNewProject(); }))
+	startNewProject(false);
+}
+
+void VideoEditorWindow::startNewProject(bool fromPreset)
+{
+	if (deferUntilLoaded([this, fromPreset]() { startNewProject(fromPreset); }))
 		return;
 	if (exporter_ || batch_ || voRecording_ || voCountdownLeft_ > 0) {
 		QMessageBox::information(this, QStringLiteral("New project"),
 			QStringLiteral("Finish the current export or voiceover recording before starting a new project."));
 		return;
 	}
+	ProjectPreset preset;
+	if (fromPreset && !configureProjectPreset(preset, true))
+		return;
 	if (!confirmDiscardOnClose())
 		return;
 
@@ -14538,7 +14571,78 @@ void VideoEditorWindow::onNewProject()
 			       {QStringLiteral("editMode"), QStringLiteral("full")},
 			       {QStringLiteral("tracks"), QJsonArray()}};
 	applyProjectJson(blank, QString(), /*quiet=*/true);
+	if (fromPreset)
+		applyProjectPreset(preset, true);
 	setWindowTitle(QStringLiteral("Video Editor"));
+}
+
+bool VideoEditorWindow::configureProjectPreset(ProjectPreset &preset, bool creatingProject)
+{
+	if (!timelineView_)
+		return false;
+	const QVector<SoundSlot> library = SoundLibrary::load();
+	ProjectPreset initial = project_presets::captureTimeline(timelineView_->model(), [this, &library](int id) {
+		const EditorSource *source = sourceById(id);
+		if (!source)
+			return SoundRef{};
+		const SoundSlot *slot = SoundLibrary::find(library, source->librarySlot);
+		if (slot && slot->builtin && slot->file.isEmpty())
+			return SoundRef{source->librarySlot, QString()};
+		return SoundRef{QString(), source->origPath.isEmpty() ? source->path : source->origPath};
+	});
+	initial.canvas = timelineCanvasSize();
+	initial.fps = projFps_;
+	initial.originalVolume = voOrigVol_->value();
+	initial.duckOriginal = voDuck_->isChecked();
+	if (!initial.defaults.exportSettings)
+		initial.defaults.exportSettings = ExportOptionsDialog::rememberedSettings();
+	auto styles = loadTextPresets();
+	if (const TlClip *clip = inspectedClip(); clip && clip->type == TlClip::Type::Text)
+		styles.insert(QStringLiteral("Selected text clip"), clip->text);
+	ProjectPresetDialog dialog(initial, styles, creatingProject, this);
+	if (dialog.exec() != QDialog::Accepted)
+		return false;
+	preset = dialog.preset();
+	return true;
+}
+
+void VideoEditorWindow::openProjectPresets()
+{
+	if (deferUntilLoaded([this]() { openProjectPresets(); }))
+		return;
+	ProjectPreset preset;
+	if (valid_ && configureProjectPreset(preset, false))
+		applyProjectPreset(preset, false);
+}
+
+void VideoEditorWindow::applyProjectPreset(const ProjectPreset &preset, bool creatingProject)
+{
+	commitSnapshot();
+	EditorSnapshot next = snapshot();
+	const auto result = project_presets::applyTimeline(next.timeline, preset, [this](const SoundRef &sound) {
+		return sourceForPresetSound(sound);
+	});
+	next.selection.track = result.existingLanes.value(next.selection.track, -1);
+	for (auto &pair : next.selection.extras)
+		pair.first = result.existingLanes.value(pair.first, -1);
+	next.projectCanvas = preset.canvas;
+	next.projectFps = preset.fps;
+	next.originalVolume = preset.originalVolume;
+	next.duckOriginal = preset.duckOriginal;
+	restoreSnapshot(next);
+	applySoundRules();
+	updateEmptyState();
+	rebuildTagsSection();
+	rebuildSoundsTab();
+	if (creatingProject) {
+		history_.clear();
+		histIndex_ = -1;
+	}
+	commitSnapshot();
+	if (result.sounds.soundsMissing > 0)
+		warnAndLog(this, QStringLiteral("Project preset"),
+			   QStringLiteral("The preset was applied. %1 sound rule(s) need a sound file that could not be opened.")
+				   .arg(result.sounds.soundsMissing));
 }
 
 void VideoEditorWindow::onSaveProject()
@@ -15098,7 +15202,11 @@ void VideoEditorWindow::applyProjectJson(const QJsonObject &root, const QString 
 			}
 		for (const QJsonValue &sv : root.value(QStringLiteral("segments")).toArray())
 			used.insert(sv.toObject().value(QStringLiteral("source")).toInt());
-		for (const QJsonValue &rv : root.value(QStringLiteral("soundRules")).toArray())
+		const QJsonArray soundRules = root.value(QStringLiteral("soundRules")).toArray();
+		// A missing sound also needs a positive id so it plays after relinking.
+		if (!soundRules.isEmpty())
+			nextSourceId_ = std::max(nextSourceId_, 1);
+		for (const QJsonValue &rv : soundRules)
 			used.insert(rv.toObject().value(QStringLiteral("source")).toInt());
 		if (root.contains(QStringLiteral("activeSource")))
 			used.insert(root.value(QStringLiteral("activeSource")).toInt());
@@ -15214,6 +15322,15 @@ void VideoEditorWindow::applyProjectJson(const QJsonObject &root, const QString 
 	loadingTotal_ = 0;
 	loading.stage(QStringLiteral("Preparing timeline…"), path);
 	EditorSnapshot s;
+	const int canvasW = root.value(QStringLiteral("canvasW")).toInt();
+	const int canvasH = root.value(QStringLiteral("canvasH")).toInt();
+	if (canvasW >= 16 && canvasH >= 16)
+		s.projectCanvas = QSize(canvasW & ~1, canvasH & ~1);
+	const double fps = root.value(QStringLiteral("fps")).toDouble();
+	s.projectFps = fps >= 1.0 && fps <= 240.0 ? fps : 0.0;
+	const QJsonObject mix = root.value(QStringLiteral("voiceoverMix")).toObject();
+	s.originalVolume = std::clamp(mix.value(QStringLiteral("originalVolume")).toInt(100), 0, 150);
+	s.duckOriginal = mix.value(QStringLiteral("duck")).toBool();
 	s.trimStart = qint64(root.value(QStringLiteral("trimStart")).toDouble(0));
 	// A blank editor (opened with no file -- "Load project" on the empty
 	// panel) has no seeker yet, and reading its duration here crashed the open
@@ -15424,33 +15541,8 @@ void VideoEditorWindow::applyProjectJson(const QJsonObject &root, const QString 
 	projectAuthor_ = root.value(QStringLiteral("author")).toString();
 	projectCreated_ =
 		QDateTime::fromString(root.value(QStringLiteral("created")).toString(), Qt::ISODate);
-	// The project's own format beats the remembered one -- opening someone
-	// else's 4K vertical edit must not quietly render it at your last setting.
-	// Absent keys mean auto, which is also what every pre-v0.1.156 project says.
-	{
-		const int cw = root.value(QStringLiteral("canvasW")).toInt();
-		const int chh = root.value(QStringLiteral("canvasH")).toInt();
-		projCanvas_ = (cw >= 16 && chh >= 16) ? QSize(cw & ~1, chh & ~1) : QSize();
-		const double f = root.value(QStringLiteral("fps")).toDouble();
-		projFps_ = (f >= 1.0 && f <= 240.0) ? f : 0.0;
-		// A project stores numbers, not which dropdown entry produced them, so
-		// a saved size that matches a preset comes back showing that preset.
-		projResCustom_ = projFpsCustom_ = false;
-		if (timelineView_)
-			timelineView_->setFrameRate(timelineFps());
-		syncProjectFormatControls();
-	}
+	projResCustom_ = projFpsCustom_ = false;
 	refreshProjectInspector();
-
-	// The voiceover mix. Absent (older projects) means the defaults, not
-	// whatever the last project left on the sliders.
-	{
-		const QJsonObject mix = root.value(QStringLiteral("voiceoverMix")).toObject();
-		if (voOrigVol_)
-			voOrigVol_->setValue(std::clamp(mix.value(QStringLiteral("originalVolume")).toInt(100), 0, 150));
-		if (voDuck_)
-			voDuck_->setChecked(mix.value(QStringLiteral("duck")).toBool(false));
-	}
 
 	// Open in the mode the project was saved in; older projects say nothing,
 	// and are opened in the mode their contents suggest.
@@ -15646,6 +15738,10 @@ EditorSnapshot VideoEditorWindow::snapshot() const
 	s.cropEnabled = canvas_->cropEnabled() || (fullEdit() && trimCropWanted_);
 	s.cropRect = canvas_->cropRectVideo();
 	s.voiceClips = voTrack_->clips();
+	s.projectCanvas = projCanvas_;
+	s.projectFps = projFps_;
+	s.originalVolume = voOrigVol_->value();
+	s.duckOriginal = voDuck_->isChecked();
 	if (timelineView_) {
 		s.timeline = timelineView_->model();
 		s.selection = timelineView_->selectionState();
@@ -15724,13 +15820,32 @@ void VideoEditorWindow::restoreSnapshot(const EditorSnapshot &s)
 	canvas_->setCropRectVideo(s.cropRect);
 
 	voTrack_->setClips(s.voiceClips);
+	const bool formatChanged = projCanvas_ != s.projectCanvas || projFps_ != s.projectFps;
+	projCanvas_ = s.projectCanvas;
+	projFps_ = s.projectFps;
+	voOrigVol_->setValue(s.originalVolume);
+	voDuck_->setChecked(s.duckOriginal);
 
 	if (timelineView_) {
+		const TimelineModel &oldTimeline = timelineView_->model();
+		const bool tagsChanged = oldTimeline.tags != s.timeline.tags;
+		const bool soundsChanged = oldTimeline.soundRules != s.timeline.soundRules || tagsChanged;
 		timelineView_->setModel(s.timeline);
+		timelineView_->setFrameRate(timelineFps());
 		// After the model: the selection is indices into it.
 		timelineView_->setSelectionState(s.selection);
 		syncPreviewTransformTarget();
 		syncProjectBackgroundControl();
+		if (tagsChanged)
+			rebuildTagsSection();
+		if (soundsChanged)
+			rebuildSoundsTab();
+	}
+	if (formatChanged) {
+		projResCustom_ = projFpsCustom_ = false;
+		const QSize size = previewCanvasSize();
+		canvas_->setVideoSize(size.width(), size.height());
+		refreshProjectInspector();
 	}
 
 	// Refresh derived UI + speed controls for the current mode.
@@ -16997,6 +17112,8 @@ void VideoEditorWindow::onSave()
 	// used to be told only a default name, which is why it could not show a
 	// duration, a resolution or a size.
 	ExportOptionsDialog::Context ec;
+	if (timelineView_)
+		ec.exportSettings = timelineView_->model().defaults.exportSettings;
 	ec.defaultName = base;
 	ec.defaultFolder = QFileInfo(inPath_).absolutePath();
 	ec.allowGif = !cuts;
@@ -17095,13 +17212,14 @@ void VideoEditorWindow::onSave()
 	ExportOptionsDialog dlg(ec, this);
 	if (dlg.exec() != QDialog::Accepted)
 		return;
-	// Spark settings live in the project: an export keeps what was set, as one
-	// undo step, and the next Spark starts from it.
 	const TlSparkSettings sparkSettings = fullEdit() && !separateExport ? dlg.sparkSettings() : sparkOriginal.spark;
-	if (fullEdit() && sparkSettings != timelineView_->model().spark) {
+	if (timelineView_) {
 		TimelineModel m = timelineView_->model();
 		m.spark = sparkSettings;
-		timelineView_->setModelAndCommit(m);
+		if (ec.exportSettings)
+			m.defaults.exportSettings = dlg.settingsForNextExport();
+		if (m != timelineView_->model())
+			timelineView_->setModelAndCommit(m);
 	}
 
 	const ClipExporter::Format fmt = dlg.format();

@@ -497,9 +497,28 @@ void SubtitleDialog::saveSettings()
 	s.setValue(kGrp + QStringLiteral("maxChars"), maxChars_->value());
 	s.setValue(kGrp + QStringLiteral("mode"), mode_->currentIndex());
 	s.setValue(kGrp + QStringLiteral("position"), position_->currentIndex());
-	s.setValue(kGrp + QStringLiteral("fontPx"), fontPx_->value());
-	s.setValue(kGrp + QStringLiteral("bold"), bold_->isChecked());
-	s.setValue(kGrp + QStringLiteral("box"), box_->isChecked());
+	if (!projectStyle_) {
+		s.setValue(kGrp + QStringLiteral("fontPx"), fontPx_->value());
+		s.setValue(kGrp + QStringLiteral("bold"), bold_->isChecked());
+		s.setValue(kGrp + QStringLiteral("box"), box_->isChecked());
+	}
+}
+
+void SubtitleDialog::setProjectStyle(const std::optional<TlText> &style)
+{
+	if (projectStyle_ == style)
+		return;
+	projectStyle_ = style;
+	if (style) {
+		fontPx_->setRange(6, 400);
+		fontPx_->setValue(style->fontPx);
+		bold_->setChecked(style->bold);
+		box_->setChecked(style->boxEnabled);
+	} else {
+		fontPx_->setRange(16, 240);
+		loadSettings();
+	}
+	updatePreview();
 }
 
 void SubtitleDialog::setTargets(const QVector<Target> &targets)
@@ -530,6 +549,8 @@ GroupRule SubtitleDialog::groupRule() const
 SubtitleLook SubtitleDialog::look() const
 {
 	SubtitleLook l;
+	if (projectStyle_)
+		l.style = *projectStyle_;
 	l.mode = SubtitleMode(mode_->currentIndex());
 	l.position = SubtitleLook::Position(position_->currentIndex());
 	l.style.fontPx = fontPx_->value();

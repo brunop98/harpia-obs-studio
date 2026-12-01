@@ -23,6 +23,7 @@
 
 #include <QColor>
 #include <QHash>
+#include <QJsonObject>
 #include <QMap>
 #include <QRect>
 #include <QString>
@@ -33,6 +34,7 @@
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <optional>
 
 namespace harpia {
 
@@ -1341,11 +1343,28 @@ struct TlSoundRule {
 	bool operator!=(const TlSoundRule &o) const { return !(*this == o); }
 };
 
+// Defaults are stored by value with the project so an earlier edit keeps its
+// setup when the named preset is changed later.
+struct TlProjectDefaults {
+	std::optional<TlText> textStyle;
+	std::optional<TlText> subtitleStyle;
+	std::optional<TlTransition> transition;
+	int transitionMs = 0; // 0 uses the usual clip-dependent duration
+	std::optional<QJsonObject> exportSettings;
+
+	bool operator==(const TlProjectDefaults &o) const
+	{
+		return textStyle == o.textStyle && subtitleStyle == o.subtitleStyle && transition == o.transition &&
+		       transitionMs == o.transitionMs && exportSettings == o.exportSettings;
+	}
+};
+
 // The whole timeline. Video tracks come first, then audio tracks. Index order IS
 // the display order (index 0 is the top lane) and, for video, the compositing
 // order: the HIGHER lane renders in FRONT, so index 0 is drawn last/on top.
 struct TimelineModel {
 	QColor backgroundColor = Qt::black;
+	TlProjectDefaults defaults;
 
 	// There is no project-level Inverse Selection here any more. A spotlight is
 	// a CLIP on an effect track, carrying its own areas -- so it has a start and
@@ -1582,7 +1601,8 @@ struct TimelineModel {
 
 	bool operator==(const TimelineModel &o) const
 	{
-		return backgroundColor == o.backgroundColor && tracks == o.tracks && markers == o.markers &&
+		return backgroundColor == o.backgroundColor && defaults == o.defaults && tracks == o.tracks &&
+		       markers == o.markers &&
 		       markerLabels == o.markerLabels &&
 		       videoEndMs == o.videoEndMs && soundRules == o.soundRules && tags == o.tags &&
 		       spark == o.spark;

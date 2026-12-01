@@ -117,8 +117,9 @@ QString formatName(ClipExporter::Format f)
 ExportOptionsDialog::ExportOptionsDialog(const Context &ctx, QWidget *parent)
 	: QDialog(parent), ctx_(ctx)
 {
-	setWindowTitle(ctx_.separateClips.isEmpty() ? QStringLiteral("Export clip")
-					     : QStringLiteral("Export clips separately"));
+	setWindowTitle(ctx_.editDefaults ? QStringLiteral("Export defaults")
+				       : ctx_.separateClips.isEmpty() ? QStringLiteral("Export clip")
+								     : QStringLiteral("Export clips separately"));
 	setModal(true);
 
 	auto *root = new QVBoxLayout(this);
@@ -172,8 +173,11 @@ ExportOptionsDialog::ExportOptionsDialog(const Context &ctx, QWidget *parent)
 	nameEdit_->setText(exportRange() && !ctx_.rangeName.isEmpty() ? ctx_.rangeName
 								     : ctx_.defaultName);
 	nameEdit_->setPlaceholderText(QStringLiteral("Output file name"));
-	form->addRow(ctx_.separateClips.isEmpty() ? QStringLiteral("File name")
-					       : QStringLiteral("Shared clip name"), nameEdit_);
+	if (ctx_.editDefaults)
+		nameEdit_->hide();
+	else
+		form->addRow(ctx_.separateClips.isEmpty() ? QStringLiteral("File name")
+						       : QStringLiteral("Shared clip name"), nameEdit_);
 
 	// Where it lands. The old dialog wrote silently beside the SOURCE file,
 	// which is not where anyone keeps their exports and was nowhere on screen.
@@ -379,6 +383,8 @@ ExportOptionsDialog::ExportOptionsDialog(const Context &ctx, QWidget *parent)
 	rl->addWidget(sizeValue_);
 	rightBox->setMinimumWidth(ctx_.separateClips.isEmpty() ? 220 : 620);
 	columns->addWidget(rightBox, 2);
+	if (ctx_.editDefaults)
+		rightBox->hide();
 
 	// ---- Buttons ----------------------------------------------------------
 	// Cancel on the left, the action on the right, and the action says what it
@@ -415,7 +421,8 @@ ExportOptionsDialog::ExportOptionsDialog(const Context &ctx, QWidget *parent)
 	connect(gifColorsCombo_, &QComboBox::currentIndexChanged, this,
 		&ExportOptionsDialog::refresh);
 	connect(gifDitherCheck_, &QCheckBox::toggled, this, &ExportOptionsDialog::refresh);
-	connect(this, &QDialog::accepted, this, &ExportOptionsDialog::saveRemembered);
+	if (!ctx_.editDefaults && !ctx_.exportSettings)
+		connect(this, &QDialog::accepted, this, &ExportOptionsDialog::saveRemembered);
 	if (tabs_) {
 		connect(tabs_, &QTabWidget::currentChanged, this, &ExportOptionsDialog::refresh);
 		if (batchList_) {
@@ -453,7 +460,8 @@ void ExportOptionsDialog::onFormatChanged()
 	const bool gif = format() == ClipExporter::Format::Gif;
 	gifRow_->setVisible(gif);
 	videoRow_->setVisible(!gif);
-	exportBtn_->setText(QStringLiteral("Export %1").arg(formatName(format())));
+	exportBtn_->setText(ctx_.editDefaults ? QStringLiteral("Use these settings")
+					     : QStringLiteral("Export %1").arg(formatName(format())));
 	refresh();
 }
 
@@ -568,6 +576,10 @@ QString ExportOptionsDialog::separateNameError() const
 
 void ExportOptionsDialog::accept()
 {
+	if (ctx_.editDefaults) {
+		QDialog::accept();
+		return;
+	}
 	if (batchMode() && hasVariations() && !ctx_.variantError.isEmpty()) {
 		refresh();
 		return;
@@ -1338,30 +1350,43 @@ qint64 ExportOptionsDialog::estimatedBytes() const
 	return estimateExportBytes(in);
 }
 
-void ExportOptionsDialog::loadRemembered()
+QJsonObject ExportOptionsDialog::rememberedSettings()
 {
 	QSettings s;
+	s.beginGroup(QLatin1String(kGroup));
+	QJsonObject values;
+	for (const QString &key : s.allKeys())
+		values.insert(key, QJsonValue::fromVariant(s.value(key)));
+	return values;
+}
+
+void ExportOptionsDialog::loadRemembered()
+{
+	const QJsonObject settings = ctx_.exportSettings ? *ctx_.exportSettings : rememberedSettings();
+	const auto value = [&settings](const QString &key, const QVariant &fallback = QVariant()) {
+		const auto found = settings.constFind(key);
+		return found != settings.constEnd() ? found.value().toVariant() : fallback;
+	};
 	for (CoverControls *c : {&variationCover_, &sparkCover_}) {
 		if (!c->box) {
 			continue;
 		}
-		const QString key = QLatin1String(kGroup) + c->key + QLatin1Char('/');
-		c->prefix->setText(s.value(key + QStringLiteral("prefix")).toString());
-		c->suffix->setText(s.value(key + QStringLiteral("suffix")).toString());
-		c->start->setValue(s.value(key + QStringLiteral("start"), 1).toInt());
-		c->digits->setValue(s.value(key + QStringLiteral("digits"), 1).toInt());
-		c->number->setChecked(s.value(key + QStringLiteral("number"), true).toBool());
-		c->firstFrame->setChecked(s.value(key + QStringLiteral("firstFrame"), false).toBool());
-		c->box->setChecked(s.value(key + QStringLiteral("enabled"), false).toBool());
+		const QString key = c->key + QLatin1Char('/');
+		c->prefix->setText(value(key + QStringLiteral("prefix")).toString());
+		c->suffix->setText(value(key + QStringLiteral("suffix")).toString());
+		c->start->setValue(value(key + QStringLiteral("start"), 1).toInt());
+		c->digits->setValue(value(key + QStringLiteral("digits"), 1).toInt());
+		c->number->setChecked(value(key + QStringLiteral("number"), true).toBool());
+		c->firstFrame->setChecked(value(key + QStringLiteral("firstFrame"), false).toBool());
+		c->box->setChecked(value(key + QStringLiteral("enabled"), false).toBool());
 	}
-	const QString fld = s.value(QLatin1String(kGroup) + QStringLiteral("folder")).toString();
+	const QString fld = value(QStringLiteral("folder")).toString();
 	if (!fld.isEmpty() && QDir(fld).exists())
 		folderEdit_->setText(QDir::toNativeSeparators(fld));
 
 	if (batchOpen_)
-		batchOpen_->setChecked(
-			s.value(QLatin1String(kGroup) + QStringLiteral("batchOpenFolder"), true).toBool());
-	const int fmt = s.value(QLatin1String(kGroup) + QStringLiteral("format"), -1).toInt();
+		batchOpen_->setChecked(value(QStringLiteral("batchOpenFolder"), true).toBool());
+	const int fmt = value(QStringLiteral("format"), -1).toInt();
 	const int fi = formatCombo_->findData(fmt);
 	if (fi >= 0)
 		formatCombo_->setCurrentIndex(fi);
@@ -1369,77 +1394,86 @@ void ExportOptionsDialog::loadRemembered()
 	// The resolution is remembered as a HEIGHT rather than an index: the preset
 	// list depends on the source, so index 2 means 480p for one clip and
 	// nothing at all for the next.
-	const int rh = s.value(QLatin1String(kGroup) + QStringLiteral("resHeight"), 0).toInt();
+	const int rh = value(QStringLiteral("resHeight"), 0).toInt();
 	const int ri = resCombo_->findData(rh);
 	if (ri >= 0)
 		resCombo_->setCurrentIndex(ri);
+	if ((ctx_.exportSettings || ctx_.editDefaults) && rh == -1) {
+		customW_->setValue(value(QStringLiteral("customW"), customW_->value()).toInt());
+		customH_->setValue(value(QStringLiteral("customH"), customH_->value()).toInt());
+	}
 
 	// Remember the explicit output rate by value, including one above the new
 	// project's original rate. Unknown values keep the default Original choice.
-	const double fps = s.value(QLatin1String(kGroup) + QStringLiteral("fps"), 0.0).toDouble();
+	const double fps = value(QStringLiteral("fps"), 0.0).toDouble();
 	for (int i = 0; i < fpsCombo_->count(); ++i)
 		if (std::abs(fpsCombo_->itemData(i).toDouble() - fps) < 0.001) {
 			fpsCombo_->setCurrentIndex(i);
 			break;
 		}
 
-	qualitySlider_->setValue(sliderForCrf(
-		s.value(QLatin1String(kGroup) + QStringLiteral("crf"), kDefaultCrf).toInt()));
-	gifFpsSpin_->setValue(
-		s.value(QLatin1String(kGroup) + QStringLiteral("gifFps"), 15).toInt());
-	const int gc = gifColorsCombo_->findData(
-		s.value(QLatin1String(kGroup) + QStringLiteral("gifColors"), 256).toInt());
+	qualitySlider_->setValue(sliderForCrf(value(QStringLiteral("crf"), kDefaultCrf).toInt()));
+	gifFpsSpin_->setValue(value(QStringLiteral("gifFps"), 15).toInt());
+	const int gc = gifColorsCombo_->findData(value(QStringLiteral("gifColors"), 256).toInt());
 	if (gc >= 0)
 		gifColorsCombo_->setCurrentIndex(gc);
-	gifDitherCheck_->setChecked(
-		s.value(QLatin1String(kGroup) + QStringLiteral("gifDither"), true).toBool());
-	gifLoopCheck_->setChecked(
-		s.value(QLatin1String(kGroup) + QStringLiteral("gifLoop"), true).toBool());
+	gifDitherCheck_->setChecked(value(QStringLiteral("gifDither"), true).toBool());
+	gifLoopCheck_->setChecked(value(QStringLiteral("gifLoop"), true).toBool());
 	const int ei = effortCombo_->findData(
-		s.value(QLatin1String(kGroup) + QStringLiteral("effort"), int(kDefaultEffort))
-			.toInt());
+		value(QStringLiteral("effort"), int(kDefaultEffort)).toInt());
 	if (ei >= 0)
 		effortCombo_->setCurrentIndex(ei);
-	chroma444Check_->setChecked(
-		s.value(QLatin1String(kGroup) + QStringLiteral("chroma444"), kDefaultChroma444)
-			.toBool());
+	chroma444Check_->setChecked(value(QStringLiteral("chroma444"), kDefaultChroma444).toBool());
 	if (ctx_.canKeepAudio)
-		audioCheck_->setChecked(
-			s.value(QLatin1String(kGroup) + QStringLiteral("keepAudio"), true).toBool());
+		audioCheck_->setChecked(value(QStringLiteral("keepAudio"), true).toBool());
+}
+
+QJsonObject ExportOptionsDialog::settingsForNextExport() const
+{
+	QJsonObject settings = ctx_.exportSettings ? *ctx_.exportSettings : QJsonObject();
+	for (const CoverControls *c : {&variationCover_, &sparkCover_}) {
+		if (!c->box) {
+			continue;
+		}
+		const QString key = c->key + QLatin1Char('/');
+		const auto cover = readCoverOptions(*c);
+		settings.insert(key + QStringLiteral("prefix"), cover.prefix);
+		settings.insert(key + QStringLiteral("suffix"), cover.suffix);
+		settings.insert(key + QStringLiteral("start"), cover.start);
+		settings.insert(key + QStringLiteral("digits"), cover.digits);
+		settings.insert(key + QStringLiteral("number"), cover.includeNumber);
+		settings.insert(key + QStringLiteral("firstFrame"), cover.firstFrame);
+		settings.insert(key + QStringLiteral("enabled"), cover.enabled);
+	}
+	settings.insert(QStringLiteral("folder"), folder());
+	settings.insert(QStringLiteral("format"), int(format()));
+	if (batchOpen_)
+		settings.insert(QStringLiteral("batchOpenFolder"), batchOpen_->isChecked());
+	settings.insert(QStringLiteral("resHeight"), resCombo_->currentData().toInt());
+	if (ctx_.exportSettings || ctx_.editDefaults) {
+		settings.insert(QStringLiteral("customW"), customW_->value());
+		settings.insert(QStringLiteral("customH"), customH_->value());
+	}
+	settings.insert(QStringLiteral("fps"), frameRate());
+	settings.insert(QStringLiteral("crf"), videoCrf());
+	settings.insert(QStringLiteral("gifFps"), gifFps());
+	settings.insert(QStringLiteral("gifColors"), gifColors());
+	settings.insert(QStringLiteral("gifDither"), gifDither());
+	settings.insert(QStringLiteral("gifLoop"), gifLoop());
+	if (ctx_.canKeepAudio || !ctx_.exportSettings)
+		settings.insert(QStringLiteral("keepAudio"), keepAudio());
+	settings.insert(QStringLiteral("effort"), int(effort()));
+	settings.insert(QStringLiteral("chroma444"), chroma444());
+	return settings;
 }
 
 void ExportOptionsDialog::saveRemembered() const
 {
 	QSettings s;
-	for (const CoverControls *c : {&variationCover_, &sparkCover_}) {
-		if (!c->box) {
-			continue;
-		}
-		const QString key = QLatin1String(kGroup) + c->key + QLatin1Char('/');
-		const auto cover = readCoverOptions(*c);
-		s.setValue(key + QStringLiteral("prefix"), cover.prefix);
-		s.setValue(key + QStringLiteral("suffix"), cover.suffix);
-		s.setValue(key + QStringLiteral("start"), cover.start);
-		s.setValue(key + QStringLiteral("digits"), cover.digits);
-		s.setValue(key + QStringLiteral("number"), cover.includeNumber);
-		s.setValue(key + QStringLiteral("firstFrame"), cover.firstFrame);
-		s.setValue(key + QStringLiteral("enabled"), cover.enabled);
-	}
-	s.setValue(QLatin1String(kGroup) + QStringLiteral("folder"), folder());
-	s.setValue(QLatin1String(kGroup) + QStringLiteral("format"), int(format()));
-	if (batchOpen_)
-		s.setValue(QLatin1String(kGroup) + QStringLiteral("batchOpenFolder"), batchOpen_->isChecked());
-	s.setValue(QLatin1String(kGroup) + QStringLiteral("resHeight"),
-		   resCombo_->currentData().toInt());
-	s.setValue(QLatin1String(kGroup) + QStringLiteral("fps"), frameRate());
-	s.setValue(QLatin1String(kGroup) + QStringLiteral("crf"), videoCrf());
-	s.setValue(QLatin1String(kGroup) + QStringLiteral("gifFps"), gifFps());
-	s.setValue(QLatin1String(kGroup) + QStringLiteral("gifColors"), gifColors());
-	s.setValue(QLatin1String(kGroup) + QStringLiteral("gifDither"), gifDither());
-	s.setValue(QLatin1String(kGroup) + QStringLiteral("gifLoop"), gifLoop());
-	s.setValue(QLatin1String(kGroup) + QStringLiteral("keepAudio"), keepAudio());
-	s.setValue(QLatin1String(kGroup) + QStringLiteral("effort"), int(effort()));
-	s.setValue(QLatin1String(kGroup) + QStringLiteral("chroma444"), chroma444());
+	s.beginGroup(QLatin1String(kGroup));
+	const QJsonObject values = settingsForNextExport();
+	for (auto it = values.constBegin(); it != values.constEnd(); ++it)
+		s.setValue(it.key(), it.value().toVariant());
 }
 
 QString ExportOptionsDialog::fileName() const

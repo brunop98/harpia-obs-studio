@@ -129,6 +129,56 @@ inline SpotlightSpec spotlightFromJson(const QJsonObject &o)
 
 
 
+inline QJsonObject transitionToJson(const TlTransition &tr)
+{
+	return {{QStringLiteral("type"), int(tr.type)}, {QStringLiteral("enabled"), tr.enabled},
+		{QStringLiteral("easeOut"), int(tr.easeOut)}, {QStringLiteral("easeIn"), int(tr.easeIn)},
+		{QStringLiteral("reverse"), tr.reverse}, {QStringLiteral("softness"), tr.softness}};
+}
+
+inline TlTransition transitionFromJson(const QJsonObject &o)
+{
+	TlTransition tr;
+	tr.type = transitionFromInt(o.value(QStringLiteral("type")).toInt());
+	tr.enabled = o.value(QStringLiteral("enabled")).toBool(true);
+	tr.easeOut = tlEaseFromInt(o.value(QStringLiteral("easeOut")).toInt());
+	tr.easeIn = tlEaseFromInt(o.value(QStringLiteral("easeIn")).toInt());
+	tr.reverse = o.value(QStringLiteral("reverse")).toBool();
+	tr.softness = std::clamp(o.value(QStringLiteral("softness")).toDouble(), 0.0, 1.0);
+	return tr;
+}
+
+inline QJsonObject projectDefaultsToJson(const TlProjectDefaults &defaults)
+{
+	QJsonObject o;
+	if (defaults.textStyle)
+		o.insert(QStringLiteral("text"), textStyleToJson(*defaults.textStyle));
+	if (defaults.subtitleStyle)
+		o.insert(QStringLiteral("subtitles"), textStyleToJson(*defaults.subtitleStyle));
+	if (defaults.transition)
+		o.insert(QStringLiteral("transition"), transitionToJson(*defaults.transition));
+	if (defaults.transitionMs > 0)
+		o.insert(QStringLiteral("transitionMs"), defaults.transitionMs);
+	if (defaults.exportSettings)
+		o.insert(QStringLiteral("export"), *defaults.exportSettings);
+	return o;
+}
+
+inline TlProjectDefaults projectDefaultsFromJson(const QJsonObject &o)
+{
+	TlProjectDefaults defaults;
+	if (const QJsonValue value = o.value(QStringLiteral("text")); value.isObject())
+		applyTextStyleFromJson(value.toObject(), defaults.textStyle.emplace());
+	if (const QJsonValue value = o.value(QStringLiteral("subtitles")); value.isObject())
+		applyTextStyleFromJson(value.toObject(), defaults.subtitleStyle.emplace());
+	if (const QJsonValue value = o.value(QStringLiteral("transition")); value.isObject())
+		defaults.transition = transitionFromJson(value.toObject());
+	defaults.transitionMs = std::clamp(o.value(QStringLiteral("transitionMs")).toInt(), 0, 10000);
+	if (const QJsonValue value = o.value(QStringLiteral("export")); value.isObject())
+		defaults.exportSettings = value.toObject();
+	return defaults;
+}
+
 inline QJsonObject clipToJson(const TlClip &c)
 {
 	QJsonObject co;
@@ -204,16 +254,8 @@ inline QJsonObject clipToJson(const TlClip &c)
 	}
 	// Only written when it differs from the default, so a project full of plain
 	// cuts stays clean.
-	if (c.transition != TlTransition()) {
-		QJsonObject tr;
-		tr[QStringLiteral("type")] = int(c.transition.type);
-		tr[QStringLiteral("enabled")] = c.transition.enabled;
-		tr[QStringLiteral("easeOut")] = int(c.transition.easeOut);
-		tr[QStringLiteral("easeIn")] = int(c.transition.easeIn);
-		tr[QStringLiteral("reverse")] = c.transition.reverse;
-		tr[QStringLiteral("softness")] = c.transition.softness;
-		co[QStringLiteral("transition")] = tr;
-	}
+	if (c.transition != TlTransition())
+		co[QStringLiteral("transition")] = transitionToJson(c.transition);
 	if (c.type == TlClip::Type::Effect) {
 		QJsonObject fo;
 		fo[QStringLiteral("kind")] = int(c.fx.type);
@@ -420,16 +462,7 @@ inline TlClip clipFromJson(const QJsonObject &co)
 		}
 		c.keys.append(k);
 	}
-	if (co.contains(QStringLiteral("transition"))) {
-		const QJsonObject tr = co.value(QStringLiteral("transition")).toObject();
-		c.transition.type = transitionFromInt(tr.value(QStringLiteral("type")).toInt(0));
-		c.transition.enabled = tr.value(QStringLiteral("enabled")).toBool(true);
-		c.transition.easeOut = tlEaseFromInt(tr.value(QStringLiteral("easeOut")).toInt(0));
-		c.transition.easeIn = tlEaseFromInt(tr.value(QStringLiteral("easeIn")).toInt(0));
-		c.transition.reverse = tr.value(QStringLiteral("reverse")).toBool(false);
-		c.transition.softness =
-			std::clamp(tr.value(QStringLiteral("softness")).toDouble(0.0), 0.0, 1.0);
-	}
+	c.transition = transitionFromJson(co.value(QStringLiteral("transition")).toObject());
 	if (c.type == TlClip::Type::Effect) {
 		const QJsonObject fo = co.value(QStringLiteral("fx")).toObject();
 		c.fx.type = fxTypeFromInt(fo.value(QStringLiteral("kind")).toInt(0));
@@ -699,6 +732,11 @@ inline void timelineToProject(const TimelineModel &m, QJsonObject &root)
 		root.remove(QStringLiteral("backgroundColor"));
 	else
 		root[QStringLiteral("backgroundColor")] = m.backgroundColor.name();
+	const QJsonObject defaults = projectDefaultsToJson(m.defaults);
+	if (defaults.isEmpty())
+		root.remove(QStringLiteral("projectDefaults"));
+	else
+		root.insert(QStringLiteral("projectDefaults"), defaults);
 	root.remove(QStringLiteral("markers"));
 	root.remove(QStringLiteral("markerLabels"));
 	root.remove(QStringLiteral("videoEndMs"));
@@ -754,6 +792,7 @@ inline void timelineToProject(const TimelineModel &m, QJsonObject &root)
 inline TimelineModel timelineFromProject(const QJsonObject &root)
 {
 	TimelineModel m;
+	m.defaults = projectDefaultsFromJson(root.value(QStringLiteral("projectDefaults")).toObject());
 	const QColor background(root.value(QStringLiteral("backgroundColor")).toString());
 	if (background.isValid() && background.alpha() == 255)
 		m.backgroundColor = background;

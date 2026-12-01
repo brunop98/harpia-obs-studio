@@ -101,6 +101,10 @@ struct EditorSnapshot {
 	bool cropEnabled = false;
 	QRect cropRect;
 	QVector<VoiceoverClip> voiceClips;
+	QSize projectCanvas;
+	double projectFps = 0.0;
+	int originalVolume = 100;
+	bool duckOriginal = false;
 	TimelineModel timeline;       // "Full editing" multi-track timeline
 	// What was selected on that timeline: undo brings the selection back with
 	// the edit, and a change of selection is a step of its own.
@@ -111,13 +115,16 @@ struct EditorSnapshot {
 	{
 		return segments == o.segments && trimStart == o.trimStart && trimEnd == o.trimEnd &&
 		       speed == o.speed && cropEnabled == o.cropEnabled && cropRect == o.cropRect &&
-		       voiceClips == o.voiceClips && timeline == o.timeline;
+		       voiceClips == o.voiceClips && projectCanvas == o.projectCanvas && projectFps == o.projectFps &&
+		       originalVolume == o.originalVolume && duckOriginal == o.duckOriginal && timeline == o.timeline;
 	}
 	bool operator==(const EditorSnapshot &o) const { return sameContent(o) && selection == o.selection; }
 };
 
 class AudioRecorder;
 class DevPanel;
+struct ProjectPreset;
+struct SoundRef;
 class FrameSeeker;
 class LevelMeter;
 class PreviewCanvas;
@@ -1093,7 +1100,6 @@ private:
 	// line runs against a copy of the model and is swapped in as ONE undo
 	// step; a line that fails changes nothing. Templates are *.js files in
 	// the templates folder, run with run("name") or from the Templates menu.
-	QPushButton *consoleBtn_ = nullptr;
 	QWidget *consolePanel_ = nullptr;
 	QPlainTextEdit *consoleOut_ = nullptr;
 	QLineEdit *consoleIn_ = nullptr;
@@ -1173,7 +1179,13 @@ private:
 	void syncProjectFormatControls(); // push the current values into the widgets
 	void syncProjectBackgroundControl();
 	void applyProjectFormat();        // read the widgets, re-render, re-measure
+	void refreshProjectFormat();
 	void onNewProject();
+	void startNewProject(bool fromPreset);
+	void openProjectPresets();
+	bool configureProjectPreset(ProjectPreset &preset, bool creatingProject);
+	void applyProjectPreset(const ProjectPreset &preset, bool creatingProject);
+	int sourceForPresetSound(const SoundRef &ref);
 	void onSaveProjectAs();
 	void openProjectWithDialogs(const QString &path, bool showSuccess = true);
 	// `quiet` suppresses the legacy wrong-source question and the "Project loaded"

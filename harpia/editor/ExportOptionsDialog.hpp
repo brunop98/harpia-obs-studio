@@ -6,8 +6,10 @@
 #include <QDialog>
 #include <functional>
 #include <QImage>
+#include <QJsonObject>
 #include <QSize>
 #include <QString>
+#include <optional>
 
 class QCheckBox;
 class QComboBox;
@@ -52,6 +54,8 @@ public:
 		bool canKeepAudio = true;
 		bool allowGif = true;  // multi-cut exports are video-only
 		QImage previewFrame;   // first frame, for the summary panel
+		std::optional<QJsonObject> exportSettings;
+		bool editDefaults = false;
 
 		// An optional sub-range the caller can write INSTEAD of the whole
 		// thing -- the selected clip, or the span the selection covers. The
@@ -120,6 +124,8 @@ public:
 
 	explicit ExportOptionsDialog(const Context &ctx, QWidget *parent = nullptr);
 
+	static QJsonObject rememberedSettings();
+	QJsonObject settingsForNextExport() const;
 	void accept() override;
 	QStringList separateNames() const;
 	bool separateOpenFolder() const;
